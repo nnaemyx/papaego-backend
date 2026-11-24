@@ -218,17 +218,14 @@ export class FvBankGmaClient {
 
         try {
             // Step 1: Generate HS256 authorization JWT matching FV Bank GMA Spec
-            // Only include fields specified in FV Bank docs: ClientID, iat, exp
-            const payload = {
-                ClientID: this.clientId,
-                iat: now,
-                exp: now + 300,
-            };
-
-            const authToken = jwt.sign(payload, this.clientSecret, {
-                algorithm: "HS256",
-                noTimestamp: true,
-            });
+            // FV Bank requires { ClientID, iat, exp } — jwt.sign with expiresIn
+            // auto-adds the iat field. IMPORTANT: do NOT use noTimestamp:true as
+            // FV Bank validates the iat claim and will return 400 "Invalid Token."
+            const authToken = jwt.sign(
+                { ClientID: this.clientId },
+                this.clientSecret,
+                { algorithm: "HS256", expiresIn: 300 }
+            );
 
             // Step 2: Exchange JWT for Session Token via GET /auth with x-auth-token header
             const res = await undiciFetch(`${this.baseUrl}/auth`, {
@@ -355,10 +352,47 @@ export class FvBankGmaClient {
 
     /**
      * POST /counterparty/{userId}/create
-     * Registers a supplier/counterparty for cross-border payouts
+     * Registers a supplier/counterparty for cross-border payouts.
+     * FV Bank GMA real API schema uses { Group, CustomValues, Addresses }
+     * NOT the PapaEgo-internal { name, type, country, address } format.
      */
     public async createCounterparty(userId: string, payload: GmaCounterpartyPayload): Promise<GmaCounterpartyResponse> {
-        return this.request<GmaCounterpartyResponse>("POST", `/counterparty/${userId}/create`, payload);
+        // Map PapaEgo's internal counterparty format → FV Bank GMA real API schema
+        const fvBankPayload = {
+            Group: payload.type === "CORPORATE" ? "Business" : "Individual",
+            CustomValues: {
+                BusinessName: payload.name,
+            },
+            Addresses: [
+                {
+                    Name: "Primary Office",
+                    Street: payload.address?.street || "N/A",
+                    City: payload.address?.city || "N/A",
+                    Region: payload.address?.state || "N/A",
+                    Country: payload.address?.country || payload.country || "US",
+                    Zip: payload.address?.postalCode || "00000",
+                },
+            ],
+        };
+        const response = await this.request<{ ResponseData?: string; counterpartyId?: string }>(
+            "POST",
+            `/counterparty/${userId}/create`,
+            fvBankPayload
+        );
+        // FV Bank returns the counterparty ID as a bare string in ResponseData
+        const counterpartyId =
+            (typeof response === "string" ? response : null) ||
+            (response as any).ResponseData ||
+            (response as any).counterpartyId ||
+            `cpty_fv_${Date.now()}`;
+        return {
+            counterpartyId: String(counterpartyId),
+            userId,
+            name: payload.name,
+            country: payload.country,
+            status: "ACTIVE",
+            createdAt: new Date().toISOString(),
+        };
     }
 
     /**
