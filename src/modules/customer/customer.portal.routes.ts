@@ -1424,6 +1424,10 @@ router.post("/wallet/moneypings/init-wallet", async (req: Request, res: Response
             status: result.data?.status,
             balanceMinor: result.data?.balance_minor,
             balance: result.data?.balance,
+            // Every MoneyPings wallet comes with a permanent dedicated virtual account
+            accountNumber: result.data?.virtual_account?.account_number,
+            accountName: result.data?.virtual_account?.account_name,
+            bankName: result.data?.virtual_account?.bank_name,
             message: result.message
         });
     } catch (error) {
@@ -1472,11 +1476,12 @@ router.post("/wallet/moneypings/pay-in", async (req: Request, res: Response) => 
 
         const { amount } = req.body;
         const numAmount = Number(amount);
-        if (!amount || isNaN(numAmount) || numAmount < 20000000) {
+        // MoneyPings minimum is NGN 500 (50,000 kobo)
+        if (!amount || isNaN(numAmount) || numAmount < 500) {
             return res.status(400).json({
-                error: "Minimum transaction amount is ₦20,000,000",
+                error: "Minimum deposit amount is ₦500",
                 code: "MINIMUM_AMOUNT_NOT_MET",
-                minAmount: 20000000
+                minAmount: 500
             });
         }
 
@@ -1574,7 +1579,8 @@ router.post("/wallet/moneypings/pay-in", async (req: Request, res: Response) => 
             amount: payInData.data?.amount,
             amountMinor: payInData.data?.amount_minor,
             currency: payInData.data?.currency,
-            expiresAt: payInData.data?.expires_at,
+            expiresAt: payInData.data?.expires_at,       // null = permanent
+            permanent: payInData.data?.permanent ?? true,
             reference: payInData.data?.reference,
             walletReference: payInData.data?.wallet_reference,
             notice: payInData.data?.notice
