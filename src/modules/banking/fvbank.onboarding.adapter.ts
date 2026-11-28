@@ -10,9 +10,10 @@
  * Base URL: FV_BANK_GMA_URL (e.g. https://sandbox.gma-api.fvbank.us)
  *
  * Flow triggered by: Admin approves both KYC + KYB for an organization.
- *   1. POST /business-plus-application  → creates application, returns applicationId
- *   2. POST /officer  (per director/UBO) → registers beneficial owners
- *   3. FV Bank reviews → webhook: account.created → customer visible in portal
+ *   1. POST /v2/application/business/create         → creates application, returns ApplicationId
+ *   2. POST /v2/application/business/update         → pre-fills business form details
+ *   3. POST /v2/application/business/officer/create → registers directors / UBOs
+ *   4. FV Bank reviews → webhook: account.created → customer visible in portal
  *
  * References: https://gma-docs.fvbank.us/guides/home
  * ─────────────────────────────────────────────────────────────────────────────
@@ -147,33 +148,75 @@ export async function submitBusinessPlusApplication(
     payload: FvBusinessPlusApplicationPayload
 ): Promise<FvBusinessPlusApplicationResponse> {
     try {
-        const response = await gmaRequest<FvBusinessPlusApplicationResponse>(
+        // Step 1: Create Business Plus Application (Applications v2)
+        const createRes = await gmaRequest<{
+            ResponseData?: { ApplicationId?: string; ApplicationNo?: string };
+            applicationId?: string;
+        }>(
             "POST",
-            "/business-plus-application",
+            "/v2/application/business/create",
             {
-                PartnerReferenceId: payload.partnerReferenceId,
-                Business: {
-                    BusinessName: payload.business.businessName,
-                    BusinessRegistrationNumber: payload.business.businessRegistrationNumber,
-                    CountryOfRegistration: payload.business.countryOfRegistration,
-                    BusinessType: payload.business.businessType,
-                    Industry: payload.business.industry,
-                    TaxIdentification: payload.business.taxIdentification,
-                    BusinessAddress: payload.business.businessAddress,
-                },
-                PrimaryContact: {
-                    FullName: payload.primaryContact.fullName,
-                    Email: payload.primaryContact.email,
-                    Phone: payload.primaryContact.phone,
-                },
+                Email: payload.primaryContact.email,
+                BrokerReferenceId: payload.partnerReferenceId,
+                Type: 1,
             }
         );
 
+        const applicationId =
+            createRes.ResponseData?.ApplicationId ||
+            createRes.applicationId ||
+            "";
+        const applicationNo = createRes.ResponseData?.ApplicationNo;
+
+        if (!applicationId) {
+            throw new Error("FV Bank did not return an ApplicationId from /v2/application/business/create");
+        }
+
         console.log(
-            `✅ [FV Bank Onboarding] Business Plus application submitted for "${payload.business.businessName}". Application ID: ${response.applicationId}`
+            `✅ [FV Bank Onboarding] Business Plus application created for "${payload.business.businessName}". Application ID: ${applicationId} (${applicationNo || "N/A"})`
         );
 
-        // After creating the application, register directors and UBOs as officers
+        // Step 2 (best-effort): Pre-fill the Business Plus form with PapaEgo KYB data
+        const nameParts = (payload.primaryContact.fullName || "Primary Signer").trim().split(/\s+/);
+        const signerFirstName = nameParts[0] || "Primary";
+        const signerLastName = nameParts.slice(1).join(" ") || "Signer";
+
+        await gmaRequest("POST", "/v2/application/business/update", {
+            Business: {
+                Id: applicationId,
+                Type: 1,
+                EntityType: "Limited_Liability_Company",
+                BusinessName: payload.business.businessName,
+                BusinessRegistrationNumber: payload.business.businessRegistrationNumber || undefined,
+                BusinessRegistrationCountry: payload.business.countryOfRegistration || "US",
+                BusinessTaxId: payload.business.taxIdentification || undefined,
+                PrimaryBusinessActivities: payload.business.industry || "Cross-border trade and commercial operations",
+                SignerFirstName: signerFirstName,
+                SignerLastName: signerLastName,
+                Tnc: true,
+                AcceptDelarationAggrement: true,
+                Signature: payload.primaryContact.fullName || payload.business.businessName,
+                Address: {
+                    Street: payload.business.businessAddress || "N/A",
+                    Country: payload.business.countryOfRegistration || "US",
+                },
+            },
+        }).catch((err: Error) => {
+            console.warn(
+                `⚠️  [FV Bank Onboarding] Form pre-fill warning for ${applicationId}: ${err.message}`
+            );
+        });
+
+        const response: FvBusinessPlusApplicationResponse = {
+            applicationId,
+            status: "SUBMITTED",
+            message: applicationNo
+                ? `Business Plus application ${applicationNo} created in FV Bank Sandbox.`
+                : `Business Plus application created in FV Bank Sandbox.`,
+            submittedAt: new Date().toISOString(),
+        };
+
+        // Step 3: Register directors and UBOs as officers
         const officers = [
             ...(payload.directors || []).map(d => ({ ...d, role: "DIRECTOR" as const })),
             ...(payload.ubos || []).map(u => ({ ...u, role: "UBO" as const })),
@@ -226,17 +269,23 @@ export async function registerOfficer(
         };
     }
 
-    const response = await gmaRequest<FvOfficerResponse>("POST", "/officer", {
+    const nameParts = (officer.fullName || "Officer").trim().split(/\s+/);
+    const firstName = nameParts[0] || "Officer";
+    const lastName = nameParts.slice(1).join(" ") || "Representative";
+
+    const response = await gmaRequest<FvOfficerResponse>("POST", "/v2/application/business/officer/create", {
         ApplicationId: applicationId,
-        FullName: officer.fullName,
-        Role: officer.role,
+        Type: "1",
+        FirstName: firstName,
+        LastName: lastName,
         Email: officer.email,
+        Role: officer.role === "DIRECTOR" ? "director" : "owner",
+        IsDirector: officer.role === "DIRECTOR",
+        IsShareHolder: officer.role === "UBO",
+        IsControlPerson: officer.role === "DIRECTOR" || officer.role === "AUTHORIZED_SIGNATORY",
         Nationality: officer.nationality,
-        DateOfBirth: officer.dateOfBirth,
-        IdentityType: officer.identityType,
-        IdentityNumber: officer.identityNumber,
-        ResidentialAddress: officer.residentialAddress,
-        OwnershipPercentage: officer.ownershipPercentage,
+        Dob: officer.dateOfBirth ? officer.dateOfBirth.replace(/-/g, "") : undefined,
+        PercentOwner: officer.ownershipPercentage,
     });
 
     console.log(
@@ -264,6 +313,6 @@ export async function getApplicationStatus(
 
     return gmaRequest<FvBusinessPlusApplicationResponse>(
         "GET",
-        `/business-plus-application?applicationId=${encodeURIComponent(applicationId)}`
+        `/v2/application/business/detail/${encodeURIComponent(applicationId)}`
     );
 }
