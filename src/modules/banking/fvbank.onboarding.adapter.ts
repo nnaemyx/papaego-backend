@@ -137,6 +137,41 @@ function simulateApplicationResponse(
     };
 }
 
+const COUNTRY_NAME_TO_ISO2: Record<string, string> = {
+    nigeria: "NG",
+    "united states": "US",
+    "united states of america": "US",
+    usa: "US",
+    "united kingdom": "GB",
+    uk: "GB",
+    "great britain": "GB",
+    ghana: "GH",
+    kenya: "KE",
+    "south africa": "ZA",
+    canada: "CA",
+    "united arab emirates": "AE",
+    uae: "AE",
+    china: "CN",
+    india: "IN",
+    germany: "DE",
+    france: "FR",
+    netherlands: "NL",
+    singapore: "SG",
+    "hong kong": "HK",
+    brazil: "BR",
+    mexico: "MX",
+    australia: "AU",
+};
+
+function toIso2Country(input?: string): string {
+    const trimmed = (input || "").trim();
+    if (!trimmed) return "US";
+    if (trimmed.length === 2) return trimmed.toUpperCase();
+    const mapped = COUNTRY_NAME_TO_ISO2[trimmed.toLowerCase()];
+    if (mapped) return mapped;
+    return trimmed.slice(0, 2).toUpperCase();
+}
+
 // ── Public API ────────────────────────────────────────────────────────────────
 
 /**
@@ -188,7 +223,7 @@ export async function submitBusinessPlusApplication(
         const nameParts = (payload.primaryContact.fullName || "Primary Signer").trim().split(/\s+/);
         const signerFirstName = nameParts[0] || "Primary";
         const signerLastName = nameParts.slice(1).join(" ") || "Signer";
-        const countryCode = (payload.business.countryOfRegistration || "US").slice(0, 2).toUpperCase();
+        const countryCode = toIso2Country(payload.business.countryOfRegistration);
         const addressObj = {
             Street: payload.business.businessAddress || "123 Main Street",
             BuildingNumber: "1",
