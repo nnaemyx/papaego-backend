@@ -195,14 +195,14 @@ export async function submitKycApplication(payload: DcKycPayload): Promise<DcApp
 
     const identityTypeMapping: Record<string, string> = {
         "NATIONAL_ID": "NIN",
-        "PASSPORT": "PASSPORT",
-        "DRIVERS_LICENSE": "DRIVERS_LICENSE",
+        "PASSPORT": "NIN", // DuckCheck currently only supports NIN for IDV
+        "DRIVERS_LICENSE": "NIN",
         "BVN": "NIN",
         "NIN": "NIN"
     };
 
     if (!payload.idNumber || payload.idNumber.trim() === "") {
-        throw new Error("Document ID Number is required for DuckCheck identity verification.");
+        throw new Error("National Identification Number (NIN) is required for DuckCheck identity verification.");
     }
 
     const webhookUrl = process.env.DUCKCHECK_CALLBACK_URL || process.env.WEBHOOK_BASE_URL
@@ -225,20 +225,22 @@ export async function submitKycApplication(payload: DcKycPayload): Promise<DcApp
         },
         document: {
             value: payload.idNumber.trim(),
-            identityType: identityTypeMapping[payload.idType] || "PASSPORT",
+            identityType: identityTypeMapping[payload.idType] || "NIN",
             country: payload.nationality?.length === 2 ? payload.nationality : "NG"
         }
     });
 
-    const verificationId = response?.verificationId || response?.sessionId || response?.applicationId || `dc_kyc_${Date.now()}`;
+    const verificationId = response?.externalReference || response?.verificationId || response?.sessionId || response?.applicationId || `dc_kyc_${Date.now()}`;
+    const rawUrl = response?.url || "";
+    const secureUrl = rawUrl ? rawUrl.replace(/^http:\/\//i, "https://") : undefined;
 
     return {
         applicationId: verificationId,
         verificationId,
         status: response?.status || "SUBMITTED",
-        url: response?.url, // Liveness / face verification URL from DuckCheck
+        url: secureUrl, // Liveness / face verification URL from DuckCheck (enforce HTTPS for camera access)
         submittedAt: new Date().toISOString(),
-        message: response?.url 
+        message: secureUrl 
             ? "DuckCheck KYC session initiated. Live face verification required." 
             : "DuckCheck KYC session initiated"
     };
