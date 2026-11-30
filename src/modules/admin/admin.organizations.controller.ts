@@ -8,7 +8,8 @@
 
 import { Request, Response, NextFunction } from "express";
 import prisma from "../../config/db";
-import { recordStatusChange } from "../compliance/status.service";
+import { recordStatusChange, mapFvBankStatus } from "../compliance/status.service";
+import { getVerificationStatus } from "../compliance/fvbank.adapter";
 import { provisionManagedAccount } from "../banking/banking.provisioning.service";
 import { submitBusinessPlusApplication } from "../banking/fvbank.onboarding.adapter";
 
@@ -132,18 +133,122 @@ export async function getOrganizationDetail(req: Request, res: Response, next: N
 }
 
 // ─────────────────────────────────────────────────────
+// Helper: Activate Organization & Push to FV Bank when both KYC and KYB are APPROVED
+// ─────────────────────────────────────────────────────
+async function activateOrganizationIfCompliant(organizationId: string, adminId: string) {
+    const [org, latestKyc, kyb] = await Promise.all([
+        prisma.organization.findUnique({ where: { id: organizationId } }),
+        prisma.kycRequest.findFirst({
+            where: { organizationId },
+            orderBy: { createdAt: "desc" }
+        }),
+        prisma.kybRequest.findUnique({ where: { organizationId } })
+    ]);
+
+    if (!org || latestKyc?.status !== "APPROVED" || kyb?.status !== "APPROVED") {
+        return;
+    }
+
+    if (org.status !== "ACTIVE") {
+        await prisma.organization.update({
+            where: { id: organizationId },
+            data: { status: "ACTIVE" }
+        });
+        await recordStatusChange({
+            organizationId,
+            entityType: "ORGANIZATION",
+            fromStatus: org.status,
+            toStatus: "ACTIVE",
+            changedBy: adminId,
+            reason: "Both KYC and KYB approved. Admin activated organization."
+        });
+    }
+
+    // Push to FV Bank Onboarding (Applications v2) if not already pushed
+    if (!kyb.fvBankApplicationId) {
+        try {
+            const fullOrg = await prisma.organization.findUnique({
+                where: { id: organizationId },
+                include: {
+                    owner: { select: { email: true, firstName: true, lastName: true, phone: true } },
+                    kybRequest: true,
+                    kycRequests: { orderBy: { createdAt: "desc" }, take: 1 }
+                }
+            });
+
+            if (fullOrg) {
+                const fullKyb = fullOrg.kybRequest;
+                const directors: any[] = Array.isArray(fullKyb?.directors) ? (fullKyb!.directors as any[]) : [];
+                const ubos: any[] = Array.isArray(fullKyb?.ubos) ? (fullKyb!.ubos as any[]) : [];
+
+                const fvAppRes = await submitBusinessPlusApplication({
+                    partnerReferenceId: fullOrg.id,
+                    business: {
+                        businessName: fullOrg.businessName,
+                        businessRegistrationNumber: fullOrg.registrationNumber || undefined,
+                        countryOfRegistration: fullOrg.countryOfRegistration,
+                        businessType: fullOrg.businessType,
+                        industry: fullOrg.industry || undefined,
+                        taxIdentification: fullKyb?.taxIdentification || undefined,
+                        businessAddress: fullKyb?.businessAddress || fullOrg.countryOfRegistration,
+                    },
+                    primaryContact: {
+                        fullName: fullOrg.owner
+                            ? `${fullOrg.owner.firstName} ${fullOrg.owner.lastName}`.trim()
+                            : fullOrg.authorizedRepName || fullOrg.businessName,
+                        email: fullOrg.contactEmail,
+                        phone: fullOrg.contactPhone || fullOrg.owner?.phone || undefined,
+                    },
+                    directors: directors.map((d: any) => ({
+                        fullName: d.name || d.fullName || "Director",
+                        role: "DIRECTOR" as const,
+                        email: d.email,
+                        nationality: d.nationality,
+                        dateOfBirth: d.dateOfBirth,
+                        residentialAddress: d.address,
+                        identityType: d.identityType,
+                        identityNumber: d.identityNumber,
+                    })),
+                    ubos: ubos.map((u: any) => ({
+                        fullName: u.name || u.fullName || "UBO",
+                        role: "UBO" as const,
+                        email: u.email,
+                        nationality: u.nationality,
+                        dateOfBirth: u.dateOfBirth,
+                        residentialAddress: u.address,
+                        ownershipPercentage: u.ownershipPercentage || u.percentage,
+                    })),
+                });
+
+                if (fullKyb && fvAppRes.applicationId) {
+                    await prisma.kybRequest.update({
+                        where: { organizationId },
+                        data: { fvBankApplicationId: fvAppRes.applicationId }
+                    });
+                }
+
+                console.log(
+                    `🏦 [FV Bank Onboarding] Business Plus application submitted for org "${fullOrg.businessName}" ` +
+                    `(ID: ${fullOrg.id}). FV App ID: ${fvAppRes.applicationId}, Status: ${fvAppRes.status}`
+                );
+            }
+        } catch (fvErr: any) {
+            console.warn(
+                `⚠️  [FV Bank Onboarding] Failed to submit Business Plus application for org ${organizationId}: ${fvErr.message}`
+            );
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────
 // POST /admin/organizations/:id/kyc/status
-// Admin review & update KYC Status
+// Admin review & update KYC Status (Accept, Reject, or Continue with FV Bank Verdict)
 // ─────────────────────────────────────────────────────
 export async function updateKycStatus(req: Request, res: Response, next: NextFunction) {
     try {
         const { id } = req.params; // orgId
         const adminId = (req as any).user.id;
-        const { kycRequestId, status, reason, note } = req.body;
-
-        if (!status) {
-            return res.status(400).json({ error: "Status is required." });
-        }
+        const { kycRequestId, status, reason, note, useFvBankVerdict } = req.body;
 
         const kyc = await prisma.kycRequest.findFirst({
             where: { id: kycRequestId, organizationId: id }
@@ -153,12 +258,33 @@ export async function updateKycStatus(req: Request, res: Response, next: NextFun
             return res.status(404).json({ error: "KYC request not found." });
         }
 
+        let targetStatus = status;
+        let finalReason = reason;
+        let finalNote = note;
+
+        if (useFvBankVerdict) {
+            if (!kyc.fvBankVerdict || !["APPROVED", "REJECTED", "ADDITIONAL_INFO_REQUIRED"].includes(kyc.fvBankVerdict)) {
+                return res.status(400).json({ error: "No finalized FV Bank verdict available to apply." });
+            }
+            targetStatus = kyc.fvBankVerdict;
+            if (targetStatus === "REJECTED" && !finalReason) {
+                finalReason = kyc.fvBankVerdictReason || "Rejected per FV Bank compliance verdict.";
+            }
+            if (!finalNote) {
+                finalNote = `Admin continued with FV Bank verdict (${targetStatus}).`;
+            }
+        }
+
+        if (!targetStatus) {
+            return res.status(400).json({ error: "Status is required." });
+        }
+
         const updatedKyc = await prisma.kycRequest.update({
             where: { id: kyc.id },
             data: {
-                status,
-                rejectionReason: status === "REJECTED" ? reason : undefined,
-                additionalInfoNote: note,
+                status: targetStatus,
+                rejectionReason: targetStatus === "REJECTED" ? (finalReason || "Rejected by compliance admin.") : null,
+                additionalInfoNote: finalNote,
                 reviewedAt: new Date()
             }
         });
@@ -167,13 +293,22 @@ export async function updateKycStatus(req: Request, res: Response, next: NextFun
             organizationId: id,
             entityType: "KYC",
             fromStatus: kyc.status,
-            toStatus: status,
+            toStatus: targetStatus,
             changedBy: adminId,
             kycRequestId: kyc.id,
-            reason: reason || note || `Admin updated KYC status to ${status}`
+            reason: finalReason || finalNote || `Admin updated KYC status to ${targetStatus}`
         });
 
-        res.json({ message: `KYC status updated to ${status}`, kyc: updatedKyc });
+        if (targetStatus === "APPROVED") {
+            await activateOrganizationIfCompliant(id, adminId);
+        }
+
+        res.json({
+            message: useFvBankVerdict
+                ? `Applied FV Bank verdict: KYC ${targetStatus}`
+                : `KYC status updated to ${targetStatus}`,
+            kyc: updatedKyc
+        });
     } catch (error) {
         next(error);
     }
@@ -181,17 +316,13 @@ export async function updateKycStatus(req: Request, res: Response, next: NextFun
 
 // ─────────────────────────────────────────────────────
 // POST /admin/organizations/:id/kyb/status
-// Admin review & update KYB Status
+// Admin review & update KYB Status (Accept, Reject, or Continue with FV Bank Verdict)
 // ─────────────────────────────────────────────────────
 export async function updateKybStatus(req: Request, res: Response, next: NextFunction) {
     try {
         const { id } = req.params; // orgId
         const adminId = (req as any).user.id;
-        const { kybRequestId, status, reason, note } = req.body;
-
-        if (!status) {
-            return res.status(400).json({ error: "Status is required." });
-        }
+        const { kybRequestId, status, reason, note, useFvBankVerdict } = req.body;
 
         const kyb = await prisma.kybRequest.findFirst({
             where: { id: kybRequestId, organizationId: id }
@@ -201,12 +332,33 @@ export async function updateKybStatus(req: Request, res: Response, next: NextFun
             return res.status(404).json({ error: "KYB request not found." });
         }
 
+        let targetStatus = status;
+        let finalReason = reason;
+        let finalNote = note;
+
+        if (useFvBankVerdict) {
+            if (!kyb.fvBankVerdict || !["APPROVED", "REJECTED", "ADDITIONAL_INFO_REQUIRED"].includes(kyb.fvBankVerdict)) {
+                return res.status(400).json({ error: "No finalized FV Bank verdict available to apply." });
+            }
+            targetStatus = kyb.fvBankVerdict;
+            if (targetStatus === "REJECTED" && !finalReason) {
+                finalReason = kyb.fvBankVerdictReason || "Rejected per FV Bank compliance verdict.";
+            }
+            if (!finalNote) {
+                finalNote = `Admin continued with FV Bank verdict (${targetStatus}).`;
+            }
+        }
+
+        if (!targetStatus) {
+            return res.status(400).json({ error: "Status is required." });
+        }
+
         const updatedKyb = await prisma.kybRequest.update({
             where: { id: kyb.id },
             data: {
-                status,
-                rejectionReason: status === "REJECTED" ? reason : undefined,
-                additionalInfoNote: note,
+                status: targetStatus,
+                rejectionReason: targetStatus === "REJECTED" ? (finalReason || "Rejected by compliance admin.") : null,
+                additionalInfoNote: finalNote,
                 reviewedAt: new Date()
             }
         });
@@ -215,112 +367,107 @@ export async function updateKybStatus(req: Request, res: Response, next: NextFun
             organizationId: id,
             entityType: "KYB",
             fromStatus: kyb.status,
-            toStatus: status,
+            toStatus: targetStatus,
             changedBy: adminId,
             kybRequestId: kyb.id,
-            reason: reason || note || `Admin updated KYB status to ${status}`
+            reason: finalReason || finalNote || `Admin updated KYB status to ${targetStatus}`
         });
 
-        // Auto activate org if both KYC and KYB are approved
-        const latestKyc = await prisma.kycRequest.findFirst({
-            where: { organizationId: id },
-            orderBy: { createdAt: "desc" }
+        if (targetStatus === "APPROVED") {
+            await activateOrganizationIfCompliant(id, adminId);
+        }
+
+        res.json({
+            message: useFvBankVerdict
+                ? `Applied FV Bank verdict: KYB ${targetStatus}`
+                : `KYB status updated to ${targetStatus}`,
+            kyb: updatedKyb
         });
+    } catch (error) {
+        next(error);
+    }
+}
 
-        if (status === "APPROVED" && latestKyc?.status === "APPROVED") {
-            await prisma.organization.update({
-                where: { id },
-                data: { status: "ACTIVE" }
-            });
-            await recordStatusChange({
-                organizationId: id,
-                entityType: "ORGANIZATION",
-                fromStatus: "DRAFT",
-                toStatus: "ACTIVE",
-                changedBy: adminId,
-                reason: "Both KYC and KYB approved. Admin activated organization."
-            });
+// ─────────────────────────────────────────────────────
+// POST /admin/organizations/:id/compliance/sync-fvbank
+// Poll FV Bank for the latest KYC/KYB verification verdict without auto-approving
+// ─────────────────────────────────────────────────────
+export async function syncFvBankCompliance(req: Request, res: Response, next: NextFunction) {
+    try {
+        const { id } = req.params;
+        const adminId = (req as any).user.id;
 
-            // ── PUSH TO FV BANK ONBOARDING (Applications v2) ───────────────────
-            // Now that KYC + KYB are both approved, submit a Business Plus
-            // application to FV Bank so this customer appears in the Sandbox
-            // Portal under Users/Accounts and is ready for UAT transactions.
-            try {
-                const fullOrg = await prisma.organization.findUnique({
-                    where: { id },
-                    include: {
-                        owner: { select: { email: true, firstName: true, lastName: true, phone: true } },
-                        kybRequest: true,
-                        kycRequests: { orderBy: { createdAt: "desc" }, take: 1 }
-                    }
-                });
+        const [latestKyc, kyb] = await Promise.all([
+            prisma.kycRequest.findFirst({ where: { organizationId: id }, orderBy: { createdAt: "desc" } }),
+            prisma.kybRequest.findUnique({ where: { organizationId: id } })
+        ]);
 
-                if (fullOrg) {
-                    const kyb = fullOrg.kybRequest;
-                    const directors: any[] = Array.isArray(kyb?.directors) ? (kyb!.directors as any[]) : [];
-                    const ubos: any[]       = Array.isArray(kyb?.ubos)      ? (kyb!.ubos      as any[]) : [];
+        const results: { kyc?: any; kyb?: any } = {};
 
-                    const fvAppRes = await submitBusinessPlusApplication({
-                        partnerReferenceId: fullOrg.id,
-                        business: {
-                            businessName:              fullOrg.businessName,
-                            businessRegistrationNumber: fullOrg.registrationNumber || undefined,
-                            countryOfRegistration:     fullOrg.countryOfRegistration,
-                            businessType:              fullOrg.businessType,
-                            industry:                  fullOrg.industry || undefined,
-                            taxIdentification:         kyb?.taxIdentification || undefined,
-                            businessAddress:           kyb?.businessAddress   || fullOrg.countryOfRegistration,
-                        },
-                        primaryContact: {
-                            fullName: fullOrg.owner
-                                ? `${fullOrg.owner.firstName} ${fullOrg.owner.lastName}`.trim()
-                                : fullOrg.authorizedRepName || fullOrg.businessName,
-                            email: fullOrg.contactEmail,
-                            phone: fullOrg.contactPhone || fullOrg.owner?.phone || undefined,
-                        },
-                        directors: directors.map((d: any) => ({
-                            fullName:            d.name || d.fullName || "Director",
-                            role:                "DIRECTOR" as const,
-                            email:               d.email,
-                            nationality:         d.nationality,
-                            dateOfBirth:         d.dateOfBirth,
-                            residentialAddress:  d.address,
-                            identityType:        d.identityType,
-                            identityNumber:      d.identityNumber,
-                        })),
-                        ubos: ubos.map((u: any) => ({
-                            fullName:             u.name || u.fullName || "UBO",
-                            role:                 "UBO" as const,
-                            email:                u.email,
-                            nationality:          u.nationality,
-                            dateOfBirth:          u.dateOfBirth,
-                            residentialAddress:   u.address,
-                            ownershipPercentage:  u.ownershipPercentage || u.percentage,
-                        })),
-                    });
+        if (latestKyc?.fvBankApplicationId) {
+            const fvRes = await getVerificationStatus(latestKyc.fvBankApplicationId, "KYC");
+            const mapped = mapFvBankStatus(fvRes.status);
+            const isFinalVerdict = ["APPROVED", "REJECTED"].includes(mapped);
+            const alreadyDecided = ["APPROVED", "REJECTED"].includes(latestKyc.status);
+            const nextStatus = isFinalVerdict && !alreadyDecided ? "MANUAL_REVIEW" : latestKyc.status;
 
-                    // Store the FV Bank applicationId on the KYB record for webhook correlation
-                    if (kyb && fvAppRes.applicationId) {
-                        await prisma.kybRequest.update({
-                            where: { organizationId: id },
-                            data: { fvBankApplicationId: fvAppRes.applicationId }
-                        });
-                    }
-
-                    console.log(
-                        `🏦 [FV Bank Onboarding] Business Plus application submitted for org "${fullOrg.businessName}" ` +
-                        `(ID: ${fullOrg.id}). FV App ID: ${fvAppRes.applicationId}, Status: ${fvAppRes.status}`
-                    );
+            results.kyc = await prisma.kycRequest.update({
+                where: { id: latestKyc.id },
+                data: {
+                    fvBankVerdict: mapped,
+                    fvBankVerdictReason: fvRes.rejectionReason || fvRes.additionalInfoNote || null,
+                    fvBankVerifiedAt: isFinalVerdict ? new Date() : latestKyc.fvBankVerifiedAt,
+                    status: nextStatus as any
                 }
-            } catch (fvErr: any) {
-                // Non-blocking — do not fail the KYB approval if FV Bank push fails
-                console.warn(
-                    `⚠️  [FV Bank Onboarding] Failed to submit Business Plus application for org ${id}: ${fvErr.message}`
-                );
+            });
+
+            if (isFinalVerdict && !alreadyDecided) {
+                await recordStatusChange({
+                    organizationId: id,
+                    entityType: "KYC",
+                    fromStatus: latestKyc.status,
+                    toStatus: nextStatus,
+                    changedBy: adminId,
+                    kycRequestId: latestKyc.id,
+                    reason: `Synced FV Bank verdict: ${mapped} — awaiting admin decision`
+                });
             }
         }
 
-        res.json({ message: `KYB status updated to ${status}`, kyb: updatedKyb });
+        if (kyb?.fvBankApplicationId) {
+            const fvRes = await getVerificationStatus(kyb.fvBankApplicationId, "KYB");
+            const mapped = mapFvBankStatus(fvRes.status);
+            const isFinalVerdict = ["APPROVED", "REJECTED"].includes(mapped);
+            const alreadyDecided = ["APPROVED", "REJECTED"].includes(kyb.status);
+            const nextStatus = isFinalVerdict && !alreadyDecided ? "MANUAL_REVIEW" : kyb.status;
+
+            results.kyb = await prisma.kybRequest.update({
+                where: { id: kyb.id },
+                data: {
+                    fvBankVerdict: mapped,
+                    fvBankVerdictReason: fvRes.rejectionReason || fvRes.additionalInfoNote || null,
+                    fvBankVerifiedAt: isFinalVerdict ? new Date() : kyb.fvBankVerifiedAt,
+                    status: nextStatus as any
+                }
+            });
+
+            if (isFinalVerdict && !alreadyDecided) {
+                await recordStatusChange({
+                    organizationId: id,
+                    entityType: "KYB",
+                    fromStatus: kyb.status,
+                    toStatus: nextStatus,
+                    changedBy: adminId,
+                    kybRequestId: kyb.id,
+                    reason: `Synced FV Bank verdict: ${mapped} — awaiting admin decision`
+                });
+            }
+        }
+
+        res.json({
+            message: "FV Bank compliance status synchronized.",
+            ...results
+        });
     } catch (error) {
         next(error);
     }

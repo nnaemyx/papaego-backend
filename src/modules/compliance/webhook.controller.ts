@@ -113,14 +113,21 @@ export async function handleFvBankWebhook(req: Request, res: Response, next: Nex
                             metadata: payload
                         });
                     } else {
+                        // When FV Bank returns a final verdict (APPROVED / REJECTED), hold in MANUAL_REVIEW
+                        // so PapaEgo admin can accept, reject, or continue with FV Bank's verdict.
+                        const isFinalVerdict = ["APPROVED", "REJECTED"].includes(internalStatus);
+                        const nextStatus = isFinalVerdict ? "MANUAL_REVIEW" : internalStatus;
+                        const verdictReason = rejectionReason || additionalInfoNote || null;
+
                         await prisma.$transaction(async (tx) => {
                             await tx.kycRequest.update({
                                 where: { id: kyc.id },
                                 data: {
-                                    status: internalStatus as any,
-                                    rejectionReason: rejectionReason || null,
-                                    additionalInfoNote: additionalInfoNote || null,
-                                    reviewedAt: ["APPROVED", "REJECTED"].includes(internalStatus) ? new Date() : undefined,
+                                    status: nextStatus as any,
+                                    fvBankVerdict: internalStatus,
+                                    fvBankVerdictReason: verdictReason,
+                                    fvBankVerifiedAt: isFinalVerdict ? new Date() : undefined,
+                                    additionalInfoNote: !isFinalVerdict ? (additionalInfoNote || null) : undefined,
                                     expiresAt: internalStatus === "EXPIRED" ? new Date() : undefined
                                 }
                             });
@@ -130,20 +137,19 @@ export async function handleFvBankWebhook(req: Request, res: Response, next: Nex
                                     organizationId: kyc.organizationId,
                                     entityType: "KYC",
                                     fromStatus: previousStatus,
-                                    toStatus: internalStatus,
+                                    toStatus: nextStatus,
                                     changedBy: "FV_BANK_WEBHOOK",
                                     kycRequestId: kyc.id,
-                                    reason: rejectionReason || additionalInfoNote || `FV Bank webhook: ${event}`,
+                                    reason: isFinalVerdict
+                                        ? `FV Bank verdict: ${internalStatus}${verdictReason ? ` (${verdictReason})` : ""} — awaiting admin decision`
+                                        : (rejectionReason || additionalInfoNote || `FV Bank webhook: ${event}`),
                                     metadata: payload as any
                                 }
                             });
                         });
 
-                        // Activate org if both KYC and KYB approved
-                        await checkAndActivateOrganization(kyc.organizationId, "FV_BANK_WEBHOOK");
-
                         // Create in-app notification
-                        await createStatusNotification(kyc.userId, "KYC", internalStatus, rejectionReason, additionalInfoNote);
+                        await createStatusNotification(kyc.userId, "KYC", nextStatus, rejectionReason, additionalInfoNote);
                     }
                 } else {
                     console.warn(`⚠️  KYC application not found for FV Bank ID: ${applicationId}`);
@@ -170,14 +176,21 @@ export async function handleFvBankWebhook(req: Request, res: Response, next: Nex
                             metadata: payload
                         });
                     } else {
+                        // When FV Bank returns a final verdict (APPROVED / REJECTED), hold in MANUAL_REVIEW
+                        // so PapaEgo admin can accept, reject, or continue with FV Bank's verdict.
+                        const isFinalVerdict = ["APPROVED", "REJECTED"].includes(internalStatus);
+                        const nextStatus = isFinalVerdict ? "MANUAL_REVIEW" : internalStatus;
+                        const verdictReason = rejectionReason || additionalInfoNote || null;
+
                         await prisma.$transaction(async (tx) => {
                             await tx.kybRequest.update({
                                 where: { id: kyb.id },
                                 data: {
-                                    status: internalStatus as any,
-                                    rejectionReason: rejectionReason || null,
-                                    additionalInfoNote: additionalInfoNote || null,
-                                    reviewedAt: ["APPROVED", "REJECTED"].includes(internalStatus) ? new Date() : undefined,
+                                    status: nextStatus as any,
+                                    fvBankVerdict: internalStatus,
+                                    fvBankVerdictReason: verdictReason,
+                                    fvBankVerifiedAt: isFinalVerdict ? new Date() : undefined,
+                                    additionalInfoNote: !isFinalVerdict ? (additionalInfoNote || null) : undefined,
                                     expiresAt: internalStatus === "EXPIRED" ? new Date() : undefined
                                 }
                             });
@@ -187,22 +200,21 @@ export async function handleFvBankWebhook(req: Request, res: Response, next: Nex
                                     organizationId: kyb.organizationId,
                                     entityType: "KYB",
                                     fromStatus: previousStatus,
-                                    toStatus: internalStatus,
+                                    toStatus: nextStatus,
                                     changedBy: "FV_BANK_WEBHOOK",
                                     kybRequestId: kyb.id,
-                                    reason: rejectionReason || additionalInfoNote || `FV Bank webhook: ${event}`,
+                                    reason: isFinalVerdict
+                                        ? `FV Bank verdict: ${internalStatus}${verdictReason ? ` (${verdictReason})` : ""} — awaiting admin decision`
+                                        : (rejectionReason || additionalInfoNote || `FV Bank webhook: ${event}`),
                                     metadata: payload as any
                                 }
                             });
                         });
 
-                        // Activate org if both KYC and KYB approved
-                        await checkAndActivateOrganization(kyb.organizationId, "FV_BANK_WEBHOOK");
-
                         // Notify org owner
                         const org = await prisma.organization.findUnique({ where: { id: kyb.organizationId } });
                         if (org) {
-                            await createStatusNotification(org.ownerId, "KYB", internalStatus, rejectionReason, additionalInfoNote);
+                            await createStatusNotification(org.ownerId, "KYB", nextStatus, rejectionReason, additionalInfoNote);
                         }
                     }
                 } else {

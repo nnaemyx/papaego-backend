@@ -1027,6 +1027,9 @@ model KycRequest {
   email               String
   idType              DocumentType
   status              VerificationStatus @default(DRAFT)
+  fvBankVerdict       String? // Verdict returned by FV Bank (e.g. APPROVED, REJECTED) before admin decision
+  fvBankVerdictReason String? // Reason/note from FV Bank compliance
+  fvBankVerifiedAt    DateTime? // When FV Bank returned its verdict
   rejectionReason     String?
   additionalInfoNote  String?
   submittedAt         DateTime?
@@ -1060,6 +1063,9 @@ model KybRequest {
   directors              Json? // Array of { name, role, dob, nationality, idDocUrl }
   ubos                   Json? // Array of { name, ownershipPct, nationality, dob }
   status                 VerificationStatus @default(DRAFT)
+  fvBankVerdict          String? // Verdict returned by FV Bank before admin decision
+  fvBankVerdictReason    String? // Reason/note from FV Bank compliance
+  fvBankVerifiedAt       DateTime? // When FV Bank returned its verdict
   rejectionReason        String?
   additionalInfoNote     String?
   submittedAt            DateTime?

@@ -78,6 +78,7 @@ import {
     updateOrganizationStatus,
     adminProvisionBank,
     adminPushToFvBank,
+    syncFvBankCompliance,
     deleteOrganization
 } from "./admin.organizations.controller";
 import {
@@ -183,6 +184,7 @@ router.post("/organizations/:id/kyb/status", updateKybStatus);
 router.post("/organizations/:id/status", updateOrganizationStatus);
 router.post("/organizations/:id/provision-bank", adminProvisionBank);
 router.post("/organizations/:id/push-to-fvbank", adminPushToFvBank);
+router.post("/organizations/:id/compliance/sync-fvbank", syncFvBankCompliance);
 router.delete("/organizations/:id", deleteOrganization);
 
 // ── Wallet & Deposits (Admin) ────────────────────────────────────────────────
