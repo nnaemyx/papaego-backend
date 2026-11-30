@@ -160,17 +160,26 @@ export async function getStatusHistory(organizationId: string, requesterId: stri
 // Map FV Bank status strings to our VerificationStatus enum
 // ─────────────────────────────────────────────────────
 export function mapFvBankStatus(fvStatus: string): string {
+    const normalized = (fvStatus || "").trim().toUpperCase();
     const mapping: Record<string, string> = {
         "PROCESSING": "PROCESSING",
+        "IN_PROGRESS": "PROCESSING",
+        "PENDING": "PROCESSING",
         "UNDER_REVIEW": "MANUAL_REVIEW",
         "MANUAL_REVIEW": "MANUAL_REVIEW",
         "ADDITIONAL_INFO_REQUIRED": "ADDITIONAL_INFO_REQUIRED",
         "APPROVED": "APPROVED",
+        "VERIFIED": "APPROVED",
+        "ACTIVE": "APPROVED",
         "REJECTED": "REJECTED",
+        "DECLINED": "REJECTED",
+        "FAILED": "REJECTED",
+        "KYC_FAILED": "REJECTED",
+        "KYC FAILED": "REJECTED",
         "EXPIRED": "EXPIRED",
         "SUBMITTED": "SUBMITTED",
         "COMPLETED": "APPROVED",
         "INITIAL": "SUBMITTED"
     };
-    return mapping[(fvStatus || "").toUpperCase()] || "PROCESSING";
+    return mapping[normalized] || "PROCESSING";
 }

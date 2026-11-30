@@ -9,9 +9,8 @@
 import { Request, Response, NextFunction } from "express";
 import prisma from "../../config/db";
 import { recordStatusChange, mapFvBankStatus } from "../compliance/status.service";
-import { getVerificationStatus } from "../compliance/fvbank.adapter";
 import { provisionManagedAccount } from "../banking/banking.provisioning.service";
-import { submitBusinessPlusApplication } from "../banking/fvbank.onboarding.adapter";
+import { submitBusinessPlusApplication, getApplicationStatus } from "../banking/fvbank.onboarding.adapter";
 
 // ─────────────────────────────────────────────────────
 // GET /admin/organizations
@@ -390,7 +389,10 @@ export async function updateKybStatus(req: Request, res: Response, next: NextFun
 
 // ─────────────────────────────────────────────────────
 // POST /admin/organizations/:id/compliance/sync-fvbank
-// Poll FV Bank for the latest KYC/KYB verification verdict without auto-approving
+// Poll FV Bank for the latest KYC/KYB verification verdict without auto-approving.
+// Uses the Business Plus Applications v2 endpoint (getApplicationStatus) which
+// returns both the overall application status (KYB) and the individual's KYC status
+// in a single call — matching the FV Bank Onboarding Portal data.
 // ─────────────────────────────────────────────────────
 export async function syncFvBankCompliance(req: Request, res: Response, next: NextFunction) {
     try {
@@ -402,66 +404,97 @@ export async function syncFvBankCompliance(req: Request, res: Response, next: Ne
             prisma.kybRequest.findUnique({ where: { organizationId: id } })
         ]);
 
-        const results: { kyc?: any; kyb?: any } = {};
+        const results: { kyc?: any; kyb?: any; source?: string } = {};
 
-        if (latestKyc?.fvBankApplicationId) {
-            const fvRes = await getVerificationStatus(latestKyc.fvBankApplicationId, "KYC");
-            const mapped = mapFvBankStatus(fvRes.status);
-            const isFinalVerdict = ["APPROVED", "REJECTED"].includes(mapped);
-            const alreadyDecided = ["APPROVED", "REJECTED"].includes(latestKyc.status);
-            const nextStatus = isFinalVerdict && !alreadyDecided ? "MANUAL_REVIEW" : latestKyc.status;
-
-            results.kyc = await prisma.kycRequest.update({
-                where: { id: latestKyc.id },
-                data: {
-                    fvBankVerdict: mapped,
-                    fvBankVerdictReason: fvRes.rejectionReason || fvRes.additionalInfoNote || null,
-                    fvBankVerifiedAt: isFinalVerdict ? new Date() : latestKyc.fvBankVerifiedAt,
-                    status: nextStatus as any
-                }
-            });
-
-            if (isFinalVerdict && !alreadyDecided) {
-                await recordStatusChange({
-                    organizationId: id,
-                    entityType: "KYC",
-                    fromStatus: latestKyc.status,
-                    toStatus: nextStatus,
-                    changedBy: adminId,
-                    kycRequestId: latestKyc.id,
-                    reason: `Synced FV Bank verdict: ${mapped} — awaiting admin decision`
-                });
-            }
-        }
-
+        // ── Primary path: use KYB's fvBankApplicationId (Business Plus App v2) ──
+        // This is what the FV Bank Onboarding Portal shows under "Applications".
+        // The same application detail holds the overall (KYB) status AND the
+        // primary individual's KYC status — so we extract both in one call.
         if (kyb?.fvBankApplicationId) {
-            const fvRes = await getVerificationStatus(kyb.fvBankApplicationId, "KYB");
-            const mapped = mapFvBankStatus(fvRes.status);
-            const isFinalVerdict = ["APPROVED", "REJECTED"].includes(mapped);
-            const alreadyDecided = ["APPROVED", "REJECTED"].includes(kyb.status);
-            const nextStatus = isFinalVerdict && !alreadyDecided ? "MANUAL_REVIEW" : kyb.status;
+            const appDetail = await getApplicationStatus(kyb.fvBankApplicationId);
 
-            results.kyb = await prisma.kybRequest.update({
-                where: { id: kyb.id },
-                data: {
-                    fvBankVerdict: mapped,
-                    fvBankVerdictReason: fvRes.rejectionReason || fvRes.additionalInfoNote || null,
-                    fvBankVerifiedAt: isFinalVerdict ? new Date() : kyb.fvBankVerifiedAt,
-                    status: nextStatus as any
-                }
-            });
+            // Map overall application status → KYB verdict
+            const kybMapped = mapFvBankStatus(appDetail.status);
+            // Map individual KYC status → KYC verdict (fall back to overall if not present)
+            const kycMapped = appDetail.kycStatus
+                ? mapFvBankStatus(appDetail.kycStatus)
+                : kybMapped;
+            const reason = appDetail.message || null;
 
-            if (isFinalVerdict && !alreadyDecided) {
-                await recordStatusChange({
-                    organizationId: id,
-                    entityType: "KYB",
-                    fromStatus: kyb.status,
-                    toStatus: nextStatus,
-                    changedBy: adminId,
-                    kybRequestId: kyb.id,
-                    reason: `Synced FV Bank verdict: ${mapped} — awaiting admin decision`
+            const isFinalKyb = ["APPROVED", "REJECTED"].includes(kybMapped);
+            const isFinalKyc = ["APPROVED", "REJECTED"].includes(kycMapped);
+
+            console.log(
+                `[Sync FV Bank] Org ${id} — appStatus: ${appDetail.status} (→ ${kybMapped}), ` +
+                `kycStatus: ${appDetail.kycStatus ?? "N/A"} (→ ${kycMapped})`
+            );
+
+            // Update KYB record
+            {
+                const alreadyDecided = ["APPROVED", "REJECTED"].includes(kyb.status);
+                const nextStatus = isFinalKyb && !alreadyDecided ? "MANUAL_REVIEW" : kyb.status;
+
+                results.kyb = await prisma.kybRequest.update({
+                    where: { id: kyb.id },
+                    data: {
+                        fvBankVerdict: kybMapped,
+                        fvBankVerdictReason: reason,
+                        fvBankVerifiedAt: isFinalKyb ? new Date() : kyb.fvBankVerifiedAt,
+                        status: nextStatus as any
+                    }
                 });
+
+                if (isFinalKyb && !alreadyDecided) {
+                    await recordStatusChange({
+                        organizationId: id,
+                        entityType: "KYB",
+                        fromStatus: kyb.status,
+                        toStatus: nextStatus,
+                        changedBy: adminId,
+                        kybRequestId: kyb.id,
+                        reason: `Synced FV Bank verdict: ${kybMapped} — awaiting admin decision`
+                    });
+                }
             }
+
+            // Update KYC record (using KYC status extracted from the same Business Plus application)
+            if (latestKyc) {
+                const alreadyDecided = ["APPROVED", "REJECTED"].includes(latestKyc.status);
+                const nextStatus = isFinalKyc && !alreadyDecided ? "MANUAL_REVIEW" : latestKyc.status;
+
+                results.kyc = await prisma.kycRequest.update({
+                    where: { id: latestKyc.id },
+                    data: {
+                        fvBankVerdict: kycMapped,
+                        fvBankVerdictReason: reason,
+                        fvBankVerifiedAt: isFinalKyc ? new Date() : latestKyc.fvBankVerifiedAt,
+                        status: nextStatus as any
+                    }
+                });
+
+                if (isFinalKyc && !alreadyDecided) {
+                    await recordStatusChange({
+                        organizationId: id,
+                        entityType: "KYC",
+                        fromStatus: latestKyc.status,
+                        toStatus: nextStatus,
+                        changedBy: adminId,
+                        kycRequestId: latestKyc.id,
+                        reason: `Synced FV Bank verdict: ${kycMapped} — awaiting admin decision`
+                    });
+                }
+            }
+
+            results.source = appDetail.applicationId.startsWith("fv_app_")
+                ? "simulation"
+                : "fvbank_live";
+
+        } else if (!kyb?.fvBankApplicationId && !latestKyc?.fvBankApplicationId) {
+            // No FV Bank application IDs on record — nothing to sync
+            return res.status(400).json({
+                error: "No FV Bank application ID found on this organization's compliance records. " +
+                       "Push the organization to FV Bank first."
+            });
         }
 
         res.json({

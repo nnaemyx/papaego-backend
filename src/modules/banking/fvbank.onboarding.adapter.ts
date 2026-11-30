@@ -410,13 +410,18 @@ export async function registerOfficer(
     return response;
 }
 
+export interface FvBusinessPlusApplicationDetailResponse extends FvBusinessPlusApplicationResponse {
+    kycStatus?: string;
+    applicationNo?: string;
+}
+
 /**
  * Retrieve the status of an existing FV Bank Business Plus application.
  * Useful for polling or admin status-check endpoints.
  */
 export async function getApplicationStatus(
     applicationId: string
-): Promise<FvBusinessPlusApplicationResponse> {
+): Promise<FvBusinessPlusApplicationDetailResponse> {
     if (fvBankGmaClient.isSimulationMode()) {
         return {
             applicationId,
@@ -426,8 +431,43 @@ export async function getApplicationStatus(
         };
     }
 
-    return gmaRequest<FvBusinessPlusApplicationResponse>(
+    const raw = await gmaRequest<any>(
         "GET",
         `/v2/application/business/detail/${encodeURIComponent(applicationId)}`
     );
+
+    const rd = raw?.ResponseData || raw?.data || raw || {};
+    const status =
+        rd.Status ||
+        rd.ApplicationStatus ||
+        rd.status ||
+        raw?.status ||
+        "UNDER_REVIEW";
+
+    const primaryInd = Array.isArray(rd.Individuals) ? rd.Individuals[0] : undefined;
+    const kycStatus =
+        rd.KycStatus ||
+        rd.KYCStatus ||
+        rd.kycStatus ||
+        primaryInd?.KycStatus ||
+        primaryInd?.KYCStatus ||
+        primaryInd?.Status ||
+        undefined;
+
+    const reason =
+        rd.RejectionReason ||
+        rd.Reason ||
+        rd.SubStatus ||
+        rd.Comment ||
+        (Array.isArray(rd.Comments) && rd.Comments[0]?.Comment) ||
+        undefined;
+
+    return {
+        applicationId: rd.ApplicationId || rd.Id || applicationId,
+        applicationNo: rd.ApplicationNo || undefined,
+        status: String(status),
+        kycStatus: kycStatus ? String(kycStatus) : undefined,
+        message: reason ? String(reason) : undefined,
+        submittedAt: rd.CreatedAt || rd.UpdatedAt || new Date().toISOString(),
+    };
 }
