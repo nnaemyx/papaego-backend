@@ -413,6 +413,7 @@ export async function registerOfficer(
 export interface FvBusinessPlusApplicationDetailResponse extends FvBusinessPlusApplicationResponse {
     kycStatus?: string;
     applicationNo?: string;
+    primaryIndividualId?: string;
 }
 
 /**
@@ -445,10 +446,18 @@ export async function getApplicationStatus(
         "UNDER_REVIEW";
 
     const primaryInd = Array.isArray(rd.Individuals) ? rd.Individuals[0] : undefined;
+    const primaryKyc = Array.isArray(rd.Kyc) ? rd.Kyc[0] : undefined;
+    const primaryIndividualId =
+        primaryKyc?.IndividualId ||
+        primaryInd?.Id ||
+        primaryInd?.IndividualId ||
+        undefined;
+
     const kycStatus =
         rd.KycStatus ||
         rd.KYCStatus ||
         rd.kycStatus ||
+        primaryKyc?.Status ||
         primaryInd?.KycStatus ||
         primaryInd?.KYCStatus ||
         primaryInd?.Status ||
@@ -465,9 +474,60 @@ export async function getApplicationStatus(
     return {
         applicationId: rd.ApplicationId || rd.Id || applicationId,
         applicationNo: rd.ApplicationNo || undefined,
+        primaryIndividualId: primaryIndividualId ? String(primaryIndividualId) : undefined,
         status: String(status),
         kycStatus: kycStatus ? String(kycStatus) : undefined,
         message: reason ? String(reason) : undefined,
         submittedAt: rd.CreatedAt || rd.UpdatedAt || new Date().toISOString(),
     };
+}
+
+// ── FV Bank Sandbox Simulation Endpoints ─────────────────────────────────────
+// Status codes: 2 = missing, 3 = approved, 4 = rejected
+
+export type FvSimulationStatusCode = 2 | 3 | 4;
+
+/**
+ * POST /simulate/form-status
+ * Simulates an application/form status change in FV Bank Sandbox and fires
+ * form.missing (2), form.approved (3), or form.rejected (4) webhook.
+ */
+export async function simulateFormStatus(
+    applicationId: string,
+    status: FvSimulationStatusCode,
+    remark?: string
+): Promise<any> {
+    return gmaRequest<any>("POST", "/simulate/form-status", {
+        Id: applicationId,
+        Status: status,
+        ...(remark ? { Remark: remark } : {}),
+    });
+}
+
+/**
+ * POST /simulate/kyc-status
+ * Simulates an individual's KYC status change in FV Bank Sandbox and fires
+ * kyc.missing (2), kyc.approved (3), or kyc.rejected (4) webhook.
+ */
+export async function simulateKycStatus(
+    individualId: string,
+    status: FvSimulationStatusCode,
+    remark?: string
+): Promise<any> {
+    return gmaRequest<any>("POST", "/simulate/kyc-status", {
+        IndividualId: individualId,
+        Status: status,
+        ...(remark ? { Remark: remark } : {}),
+    });
+}
+
+/**
+ * POST /simulate/create-account
+ * Triggers sandbox account opening once form, documents, KYC, sanctions,
+ * and risk are all approved.
+ */
+export async function simulateCreateAccount(applicationId: string): Promise<any> {
+    return gmaRequest<any>("POST", "/simulate/create-account", {
+        Id: applicationId,
+    });
 }

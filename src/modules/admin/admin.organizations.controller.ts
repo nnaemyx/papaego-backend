@@ -10,7 +10,14 @@ import { Request, Response, NextFunction } from "express";
 import prisma from "../../config/db";
 import { recordStatusChange, mapFvBankStatus } from "../compliance/status.service";
 import { provisionManagedAccount } from "../banking/banking.provisioning.service";
-import { submitBusinessPlusApplication, getApplicationStatus } from "../banking/fvbank.onboarding.adapter";
+import {
+    submitBusinessPlusApplication,
+    getApplicationStatus,
+    simulateFormStatus,
+    simulateKycStatus,
+    simulateCreateAccount,
+    type FvSimulationStatusCode,
+} from "../banking/fvbank.onboarding.adapter";
 
 // ─────────────────────────────────────────────────────
 // GET /admin/organizations
@@ -503,6 +510,114 @@ export async function syncFvBankCompliance(req: Request, res: Response, next: Ne
         });
     } catch (error) {
         next(error);
+    }
+}
+
+// ─────────────────────────────────────────────────────
+// POST /admin/organizations/:id/compliance/simulate-fvbank
+// Trigger FV Bank Sandbox Simulation endpoints (/simulate/form-status,
+// /simulate/kyc-status, /simulate/create-account) and store the resulting verdict.
+// ─────────────────────────────────────────────────────
+export async function simulateFvBankCompliance(req: Request, res: Response, next: NextFunction) {
+    try {
+        const { id } = req.params;
+        const { action, status, remark } = req.body as {
+            action: "KYC" | "FORM" | "CREATE_ACCOUNT";
+            status?: "APPROVED" | "REJECTED" | "MISSING";
+            remark?: string;
+        };
+
+        if (!["KYC", "FORM", "CREATE_ACCOUNT"].includes(action)) {
+            return res.status(400).json({ error: "Invalid simulation action. Use KYC, FORM, or CREATE_ACCOUNT." });
+        }
+
+        const [latestKyc, kyb] = await Promise.all([
+            prisma.kycRequest.findFirst({ where: { organizationId: id }, orderBy: { createdAt: "desc" } }),
+            prisma.kybRequest.findUnique({ where: { organizationId: id } }),
+        ]);
+
+        if (!kyb?.fvBankApplicationId) {
+            return res.status(400).json({
+                error: "No FV Bank Application ID found. Push the organization to FV Bank Sandbox first."
+            });
+        }
+
+        // Force live sandbox call when admin explicitly triggers simulation
+        const { fvBankGmaClient } = await import("../banking/fvbank.gma.client");
+        fvBankGmaClient.resetSimulation();
+
+        const statusCodeMap: Record<string, FvSimulationStatusCode> = {
+            MISSING: 2,
+            APPROVED: 3,
+            REJECTED: 4,
+        };
+
+        if (action === "CREATE_ACCOUNT") {
+            const simRes = await simulateCreateAccount(kyb.fvBankApplicationId);
+            return res.json({
+                message: "FV Bank Sandbox account creation requested.",
+                fvBankResponse: simRes,
+            });
+        }
+
+        const targetVerdict = status || "APPROVED";
+        const statusCode = statusCodeMap[targetVerdict];
+        if (!statusCode) {
+            return res.status(400).json({ error: "Invalid status. Use APPROVED, REJECTED, or MISSING." });
+        }
+
+        const mappedVerdict =
+            targetVerdict === "MISSING" ? "ADDITIONAL_INFO_REQUIRED" : targetVerdict;
+
+        if (action === "FORM") {
+            const simRes = await simulateFormStatus(kyb.fvBankApplicationId, statusCode, remark);
+            const updatedKyb = await prisma.kybRequest.update({
+                where: { id: kyb.id },
+                data: {
+                    fvBankVerdict: mappedVerdict,
+                    fvBankVerdictReason: remark || null,
+                    fvBankVerifiedAt: ["APPROVED", "REJECTED"].includes(mappedVerdict)
+                        ? new Date()
+                        : kyb.fvBankVerifiedAt,
+                },
+            });
+            return res.json({
+                message: `FV Bank Sandbox Form status simulated to ${targetVerdict}.`,
+                kyb: updatedKyb,
+                fvBankResponse: simRes,
+            });
+        }
+
+        // action === "KYC"
+        const appDetail = await getApplicationStatus(kyb.fvBankApplicationId);
+        if (!appDetail.primaryIndividualId) {
+            return res.status(400).json({
+                error: "Could not find IndividualId on FV Bank application detail (Kyc[] / Individuals[])."
+            });
+        }
+
+        const simRes = await simulateKycStatus(appDetail.primaryIndividualId, statusCode, remark);
+        let updatedKyc = null;
+        if (latestKyc) {
+            updatedKyc = await prisma.kycRequest.update({
+                where: { id: latestKyc.id },
+                data: {
+                    fvBankVerdict: mappedVerdict,
+                    fvBankVerdictReason: remark || null,
+                    fvBankVerifiedAt: ["APPROVED", "REJECTED"].includes(mappedVerdict)
+                        ? new Date()
+                        : latestKyc.fvBankVerifiedAt,
+                },
+            });
+        }
+
+        return res.json({
+            message: `FV Bank Sandbox KYC status simulated to ${targetVerdict}.`,
+            kyc: updatedKyc,
+            fvBankResponse: simRes,
+        });
+    } catch (error: any) {
+        res.status(400).json({ error: error.message || "FV Bank simulation failed." });
     }
 }
 
