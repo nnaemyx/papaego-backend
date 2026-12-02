@@ -3,6 +3,7 @@ import prisma from "../../config/db";
 import { verifyWebhookSignature as verifyDuckCheckSignature } from "./duckcheck.adapter";
 import { verifyWebhookSignature as verifyFvBankSignature, FvApplicationResponse } from "./fvbank.adapter";
 import { recordStatusChange, mapFvBankStatus, validateStatusTransition } from "./status.service";
+import { processBankingWebhook } from "../banking/banking.webhook.service";
 
 // ─────────────────────────────────────────────────────
 // Inbound webhook from DuckCheck / Compliance Partner
@@ -23,19 +24,67 @@ export async function handleFvBankWebhook(req: Request, res: Response, next: Nex
         }
 
         const payload = req.body || {};
+        const rawEvent = String(payload.event || payload.Event || payload.eventType || "");
+        const lowerEvent = rawEvent.toLowerCase();
+        const eventData = payload.data || payload.Data || payload;
 
-        // Parse DuckCheck & compliance partner payloads:
+        // 1b. Handle FV Bank GMA dot-notation account.created / account.* events
+        if (lowerEvent.startsWith("account.")) {
+            const mappedBankEvent =
+                lowerEvent === "account.created" ? "ACCOUNT_CREATED" :
+                lowerEvent === "account.activated" ? "ACCOUNT_ACTIVATED" :
+                lowerEvent === "account.suspended" ? "ACCOUNT_SUSPENDED" :
+                lowerEvent === "account.frozen" ? "ACCOUNT_FROZEN" :
+                lowerEvent === "account.closed" ? "ACCOUNT_CLOSED" :
+                "BANKING_INFO_UPDATED";
+
+            const bankingResult = await processBankingWebhook(rawBody || JSON.stringify(payload), signature, {
+                event: mappedBankEvent as any,
+                fvAccountId: eventData.AccountId || eventData.accountId || eventData.fvAccountId || eventData.ApplicationId || eventData.Id || "",
+                partnerOrgId: eventData.BrokerReferenceId || eventData.partnerOrgId || eventData.partnerReferenceId || payload.partnerOrgId,
+                accountNumber: eventData.AccountNumber || eventData.accountNumber,
+                routingNumber: eventData.RoutingNumber || eventData.routingNumber,
+                accountHolder: eventData.AccountHolder || eventData.BusinessName || eventData.accountHolder,
+                status: eventData.Status || eventData.status,
+                eventId: payload.eventId || payload.messageId || payload.Id,
+            });
+            return res.status(200).json({ received: true, ...bankingResult });
+        }
+
+        // Parse DuckCheck, FV Bank GMA dot-notation (form.*, kyc.*, document.*), & compliance partner payloads:
         // KYC: { sessionId: "...", status: "approved" | "rejected", person: {...} }
         // KYB: { requestId: "...", verificationResult: "APPROVED" | "REJECTED", eventType: "BUSINESS_VERIFICATION", reason: "..." }
         let applicationType: "KYC" | "KYB" = payload.applicationType;
-        let applicationId: string = payload.applicationId || payload.sessionId || payload.requestId || payload.id || payload.externalReference;
-        let event: string = payload.event || payload.eventType || "VERIFICATION_DECISION";
-        let status: string = payload.status;
-        let rejectionReason: string = payload.rejectionReason || payload.reason;
-        let additionalInfoNote: string = payload.additionalInfoNote;
-        let partnerOrgId: string = payload.partnerOrgId;
+        let applicationId: string =
+            payload.applicationId ||
+            eventData.ApplicationId ||
+            eventData.FormId ||
+            payload.sessionId ||
+            payload.requestId ||
+            payload.id ||
+            eventData.Id ||
+            payload.externalReference;
+        let event: string = rawEvent || "VERIFICATION_DECISION";
+        let status: string = payload.status || eventData.Status;
+        let rejectionReason: string = payload.rejectionReason || payload.reason || eventData.Remark || eventData.Reason;
+        let additionalInfoNote: string = payload.additionalInfoNote || eventData.Remark;
+        let partnerOrgId: string = payload.partnerOrgId || eventData.BrokerReferenceId || eventData.partnerReferenceId;
 
-        if (payload.sessionId || payload.person || payload.externalReference) {
+        if (lowerEvent.startsWith("form.") || lowerEvent.startsWith("document.")) {
+            applicationType = "KYB";
+            applicationId = eventData.ApplicationId || eventData.FormId || eventData.Id || applicationId;
+            status = lowerEvent.endsWith(".approved") ? "APPROVED"
+                : lowerEvent.endsWith(".rejected") ? "REJECTED"
+                : lowerEvent.endsWith(".missing") ? "ADDITIONAL_INFO_REQUIRED"
+                : status || "PROCESSING";
+        } else if (lowerEvent.startsWith("kyc.")) {
+            applicationType = "KYC";
+            applicationId = eventData.ApplicationId || eventData.IndividualId || eventData.KycId || eventData.Id || applicationId;
+            status = lowerEvent.endsWith(".approved") ? "APPROVED"
+                : lowerEvent.endsWith(".rejected") ? "REJECTED"
+                : lowerEvent.endsWith(".missing") ? "ADDITIONAL_INFO_REQUIRED"
+                : status || "PROCESSING";
+        } else if (payload.sessionId || payload.person || payload.externalReference) {
             applicationType = "KYC";
             applicationId = payload.sessionId || payload.externalReference || applicationId;
             status = payload.status === "approved" ? "APPROVED" : payload.status === "rejected" ? "REJECTED" : payload.status;

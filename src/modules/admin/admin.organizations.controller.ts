@@ -15,7 +15,11 @@ import {
     getApplicationStatus,
     simulateFormStatus,
     simulateKycStatus,
+    simulateDocumentStatus,
+    simulateSanctionStatus,
+    simulateRiskStatus,
     simulateCreateAccount,
+    runSandboxApprovalSequence,
     type FvSimulationStatusCode,
 } from "../banking/fvbank.onboarding.adapter";
 
@@ -516,19 +520,21 @@ export async function syncFvBankCompliance(req: Request, res: Response, next: Ne
 // ─────────────────────────────────────────────────────
 // POST /admin/organizations/:id/compliance/simulate-fvbank
 // Trigger FV Bank Sandbox Simulation endpoints (/simulate/form-status,
-// /simulate/kyc-status, /simulate/create-account) and store the resulting verdict.
+// /simulate/kyc-status, /simulate/document-status, /simulate/sanction-status,
+// /simulate/risk-status, /simulate/create-account, or FULL_SEQUENCE).
 // ─────────────────────────────────────────────────────
 export async function simulateFvBankCompliance(req: Request, res: Response, next: NextFunction) {
     try {
         const { id } = req.params;
         const { action, status, remark } = req.body as {
-            action: "KYC" | "FORM" | "CREATE_ACCOUNT";
+            action: "KYC" | "FORM" | "DOCUMENT" | "SANCTION" | "RISK" | "CREATE_ACCOUNT" | "FULL_SEQUENCE";
             status?: "APPROVED" | "REJECTED" | "MISSING";
             remark?: string;
         };
 
-        if (!["KYC", "FORM", "CREATE_ACCOUNT"].includes(action)) {
-            return res.status(400).json({ error: "Invalid simulation action. Use KYC, FORM, or CREATE_ACCOUNT." });
+        const allowedActions = ["KYC", "FORM", "DOCUMENT", "SANCTION", "RISK", "CREATE_ACCOUNT", "FULL_SEQUENCE"];
+        if (!allowedActions.includes(action)) {
+            return res.status(400).json({ error: `Invalid simulation action. Use one of: ${allowedActions.join(", ")}.` });
         }
 
         const [latestKyc, kyb] = await Promise.all([
@@ -545,6 +551,27 @@ export async function simulateFvBankCompliance(req: Request, res: Response, next
         // Force live sandbox call when admin explicitly triggers simulation
         const { fvBankGmaClient } = await import("../banking/fvbank.gma.client");
         fvBankGmaClient.resetSimulation();
+
+        if (action === "FULL_SEQUENCE") {
+            const seqRes = await runSandboxApprovalSequence(
+                kyb.fvBankApplicationId,
+                remark || "Approved via PapaEgo Admin"
+            );
+            await prisma.kybRequest.update({
+                where: { id: kyb.id },
+                data: { fvBankVerdict: "APPROVED", fvBankVerifiedAt: new Date() },
+            });
+            if (latestKyc) {
+                await prisma.kycRequest.update({
+                    where: { id: latestKyc.id },
+                    data: { fvBankVerdict: "APPROVED", fvBankVerifiedAt: new Date() },
+                });
+            }
+            return res.json({
+                message: "Executed full FV Bank Sandbox approval & create-account sequence.",
+                ...seqRes,
+            });
+        }
 
         const statusCodeMap: Record<string, FvSimulationStatusCode> = {
             MISSING: 2,
@@ -588,15 +615,52 @@ export async function simulateFvBankCompliance(req: Request, res: Response, next
             });
         }
 
+        if (action === "SANCTION") {
+            const simRes = await simulateSanctionStatus(kyb.fvBankApplicationId, statusCode, { remark });
+            return res.json({
+                message: `FV Bank Sandbox Sanctions status simulated to ${targetVerdict}.`,
+                fvBankResponse: simRes,
+            });
+        }
+
+        if (action === "RISK") {
+            const simRes = await simulateRiskStatus(kyb.fvBankApplicationId, statusCode, remark);
+            return res.json({
+                message: `FV Bank Sandbox Risk status simulated to ${targetVerdict}.`,
+                fvBankResponse: simRes,
+            });
+        }
+
+        if (action === "DOCUMENT") {
+            const appDetail = await getApplicationStatus(kyb.fvBankApplicationId);
+            const docs = appDetail.documents || [];
+            if (docs.length === 0) {
+                return res.status(400).json({ error: "No Documents[].RecordId found on FV Bank application detail." });
+            }
+            const docResults = [];
+            for (const doc of docs) {
+                docResults.push(await simulateDocumentStatus(doc.recordId, statusCode, remark));
+            }
+            return res.json({
+                message: `FV Bank Sandbox Document status simulated to ${targetVerdict} (${docs.length} document(s)).`,
+                fvBankResponse: docResults,
+            });
+        }
+
         // action === "KYC"
         const appDetail = await getApplicationStatus(kyb.fvBankApplicationId);
-        if (!appDetail.primaryIndividualId) {
+        const individuals = appDetail.kycIndividuals || [];
+        if (individuals.length === 0) {
             return res.status(400).json({
                 error: "Could not find IndividualId on FV Bank application detail (Kyc[] / Individuals[])."
             });
         }
 
-        const simRes = await simulateKycStatus(appDetail.primaryIndividualId, statusCode, remark);
+        const kycResults = [];
+        for (const ind of individuals) {
+            kycResults.push(await simulateKycStatus(ind.individualId, statusCode, remark));
+        }
+
         let updatedKyc = null;
         if (latestKyc) {
             updatedKyc = await prisma.kycRequest.update({
@@ -612,9 +676,9 @@ export async function simulateFvBankCompliance(req: Request, res: Response, next
         }
 
         return res.json({
-            message: `FV Bank Sandbox KYC status simulated to ${targetVerdict}.`,
+            message: `FV Bank Sandbox KYC status simulated to ${targetVerdict} (${individuals.length} individual(s)).`,
             kyc: updatedKyc,
-            fvBankResponse: simRes,
+            fvBankResponse: kycResults,
         });
     } catch (error: any) {
         res.status(400).json({ error: error.message || "FV Bank simulation failed." });

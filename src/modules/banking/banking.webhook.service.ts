@@ -82,7 +82,7 @@ function eventToTargetStatus(event: BankingWebhookEvent): BankAccountStatus | nu
 export async function processBankingWebhook(
     rawBody: string,
     signature: string | undefined,
-    payload: BankingWebhookPayload
+    payload: BankingWebhookPayload | Record<string, any>
 ) {
     // 1. Verify HMAC signature (throws for tampered payloads).
     const isValidSig = FvBankBanking.verifyBankingWebhookSignature(rawBody, signature || "");
@@ -90,9 +90,37 @@ export async function processBankingWebhook(
         throw new Error("Invalid banking webhook HMAC signature");
     }
 
-    const event = payload.event;
-    const fvAccountId = payload.fvAccountId;
-    const partnerOrgId = payload.partnerOrgId;
+    // Normalize FV Bank GMA dot-notation events (e.g. "account.created") as well as internal enum names
+    const rawAny = payload as any;
+    const rawEvent = String(rawAny.event || rawAny.Event || "");
+    const lowerEvent = rawEvent.toLowerCase();
+    const dotEventMap: Record<string, BankingWebhookEvent> = {
+        "account.created": "ACCOUNT_CREATED",
+        "account.activated": "ACCOUNT_ACTIVATED",
+        "account.suspended": "ACCOUNT_SUSPENDED",
+        "account.frozen": "ACCOUNT_FROZEN",
+        "account.closed": "ACCOUNT_CLOSED",
+    };
+    const dataObj = rawAny.data || rawAny.Data || rawAny;
+
+    const event: BankingWebhookEvent = (dotEventMap[lowerEvent] || rawEvent || "BANKING_INFO_UPDATED") as BankingWebhookEvent;
+    const fvAccountId: string =
+        rawAny.fvAccountId || dataObj.AccountId || dataObj.accountId || dataObj.ApplicationId || dataObj.Id || "";
+    const partnerOrgId: string | undefined =
+        rawAny.partnerOrgId || dataObj.BrokerReferenceId || dataObj.partnerReferenceId;
+    const normalizedPayload: BankingWebhookPayload = {
+        event,
+        fvAccountId,
+        partnerOrgId,
+        status: rawAny.status || dataObj.Status,
+        accountNumber: rawAny.accountNumber || dataObj.AccountNumber,
+        routingNumber: rawAny.routingNumber || dataObj.RoutingNumber,
+        accountHolder: rawAny.accountHolder || dataObj.AccountHolder || dataObj.BusinessName,
+        details: rawAny.details || dataObj.Details,
+        reason: rawAny.reason || dataObj.Reason,
+        eventId: rawAny.eventId || rawAny.messageId,
+        deliveryId: rawAny.deliveryId,
+    };
 
     // 2. Resolve local bank account (by FV account id, then partner org id).
     let bankAccount = fvAccountId
@@ -137,25 +165,25 @@ export async function processBankingWebhook(
         }
 
         const previousStatus = bankAccount.status;
-        const details = payload.details || payload.reason || `FV Bank webhook event: ${event}`;
+        const details = normalizedPayload.details || normalizedPayload.reason || `FV Bank webhook event: ${event}`;
 
         // 5. BANKING_INFO_UPDATED — patch mutable fields, no status change.
         if (event === "BANKING_INFO_UPDATED") {
-            if (payload.accountHolder || payload.routingNumber) {
+            if (normalizedPayload.accountHolder || normalizedPayload.routingNumber) {
                 await prisma.$transaction(async (tx) => {
                     await tx.bankAccount.update({
                         where: { id: bankAccount!.id },
                         data: {
-                            accountHolder: payload.accountHolder || bankAccount!.accountHolder,
-                            routingNumber: payload.routingNumber || bankAccount!.routingNumber
+                            accountHolder: normalizedPayload.accountHolder || bankAccount!.accountHolder,
+                            routingNumber: normalizedPayload.routingNumber || bankAccount!.routingNumber
                         }
                     });
                     if (bankAccount!.bankingProfile) {
                         await tx.bankingProfile.update({
                             where: { id: bankAccount!.bankingProfile.id },
                             data: {
-                                accountHolder: payload.accountHolder || bankAccount!.accountHolder,
-                                routingNumber: payload.routingNumber || bankAccount!.routingNumber
+                                accountHolder: normalizedPayload.accountHolder || bankAccount!.accountHolder,
+                                routingNumber: normalizedPayload.routingNumber || bankAccount!.routingNumber
                             }
                         });
                     }

@@ -9,6 +9,8 @@
 import prisma from "../../config/db";
 import { checkBankingEligibility } from "./banking.eligibility.service";
 import * as FvBankBanking from "./fvbank.banking.adapter";
+import { runSandboxApprovalSequence } from "./fvbank.onboarding.adapter";
+import { fvBankGmaClient } from "./fvbank.gma.client";
 import { BankAccountStatus } from "@prisma/client";
 import {
     notifyProvisioningPending,
@@ -82,7 +84,22 @@ export async function provisionManagedAccount(organizationId: string, userId: st
         recipientEmail: org.contactEmail
     });
 
-    // 3. Submit account creation request to FV Bank via adapter
+    // 3. If org has an FV Bank Business Plus application in Sandbox, run the
+    //    FV Bank sandbox approval + /simulate/create-account sequence first.
+    let sandboxSequenceResult: any = null;
+    const fvAppId = org.kybRequest?.fvBankApplicationId;
+    const isSandboxEnv = (process.env.FV_BANK_GMA_URL || process.env.FV_BANK_API_URL || "sandbox").includes("sandbox");
+    if (fvAppId && !fvAppId.startsWith("fv_app_") && isSandboxEnv) {
+        try {
+            fvBankGmaClient.resetSimulation();
+            sandboxSequenceResult = await runSandboxApprovalSequence(fvAppId, "Approved via PapaEgo Account Provisioning");
+            console.log(`🏦 [FV Bank Provisioning] Sandbox sequence completed for ${fvAppId}:`, sandboxSequenceResult.steps.map((s: any) => `${s.step}:${s.ok ? "OK" : s.error}`));
+        } catch (seqErr: any) {
+            console.warn(`⚠️  [FV Bank Provisioning] Sandbox sequence warning for ${fvAppId}: ${seqErr.message}`);
+        }
+    }
+
+    // 4. Submit account creation request to FV Bank via adapter
     let fvRes: FvBankBanking.FvCreateAccountResponse;
     try {
         fvRes = await FvBankBanking.requestManagedAccount({
@@ -115,9 +132,10 @@ export async function provisionManagedAccount(organizationId: string, userId: st
         throw new Error(`FV Bank provisioning request failed: ${err.message}`);
     }
 
-    // 3. Map status string to Prisma BankAccountStatus
+    // 5. Map status string to Prisma BankAccountStatus
     const statusMap: Record<string, BankAccountStatus> = {
         PENDING_CREATION: "PENDING_CREATION",
+        PENDING_APPROVAL: "PENDING_CREATION",
         CREATING: "CREATING",
         ACTIVE: "ACTIVE",
         RESTRICTED: "RESTRICTED",
@@ -125,7 +143,7 @@ export async function provisionManagedAccount(organizationId: string, userId: st
         FROZEN: "FROZEN",
         CLOSED: "CLOSED"
     };
-    const accStatus: BankAccountStatus = statusMap[fvRes.status] || "ACTIVE";
+    const accStatus: BankAccountStatus = statusMap[fvRes.status] || "PENDING_CREATION";
 
     // 5. Mask account number for BankingProfile (e.g., "•••• 6789")
     const last4 = fvRes.accountNumber.slice(-4);

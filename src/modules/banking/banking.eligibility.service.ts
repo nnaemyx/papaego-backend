@@ -64,10 +64,19 @@ export async function checkBankingEligibility(organizationId: string): Promise<E
 
     const latestKyc = org.kycRequests[0];
     const kycNotExpired = !latestKyc?.expiresAt || latestKyc.expiresAt > now;
-    const kycApproved = latestKyc !== undefined && latestKyc.status === "APPROVED" && kycNotExpired;
+    // FV Bank handles compliance directly; internal KYC/KYB records are optional.
+    // If an internal record exists, allow if APPROVED or if org is already ACTIVE / FV Bank linked.
+    const hasFvBankApp = Boolean(org.kybRequest?.fvBankApplicationId);
+    const kycApproved =
+        !latestKyc
+            ? (organizationActive || hasFvBankApp)
+            : ((latestKyc.status === "APPROVED" && kycNotExpired) || organizationActive || hasFvBankApp);
 
     const kybNotExpired = !org.kybRequest?.expiresAt || org.kybRequest.expiresAt > now;
-    const kybApproved = org.kybRequest !== null && org.kybRequest.status === "APPROVED" && kybNotExpired;
+    const kybApproved =
+        !org.kybRequest
+            ? (organizationActive || hasFvBankApp)
+            : ((org.kybRequest.status === "APPROVED" && kybNotExpired) || organizationActive || hasFvBankApp);
 
 
     // No existing active managed bank account (ignore in-flight uncompleted placeholder)

@@ -7,7 +7,8 @@ import {
     getMyOrganization,
     updateOrganization,
     getOrganizationMembers,
-    inviteMember
+    inviteMember,
+    submitOrganizationToFvBank
 } from "./organization.controller";
 import { createOrganizationSchema, updateOrganizationSchema, inviteMemberSchema } from "./organization.schema";
 
@@ -22,5 +23,6 @@ router.get("/:id", getOrganization);
 router.patch("/:id", validate(updateOrganizationSchema), updateOrganization);
 router.get("/:id/members", getOrganizationMembers);
 router.post("/:id/members", validate(inviteMemberSchema), inviteMember);
+router.post("/:id/submit-fvbank", submitOrganizationToFvBank);
 
 export default router;

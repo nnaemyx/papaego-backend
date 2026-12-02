@@ -414,11 +414,14 @@ export interface FvBusinessPlusApplicationDetailResponse extends FvBusinessPlusA
     kycStatus?: string;
     applicationNo?: string;
     primaryIndividualId?: string;
+    kycIndividuals?: Array<{ individualId: string; status?: string; link?: string }>;
+    documents?: Array<{ recordId: string; documentType?: string; status?: string }>;
+    accountOpeningStatus?: string;
 }
 
 /**
  * Retrieve the status of an existing FV Bank Business Plus application.
- * Useful for polling or admin status-check endpoints.
+ * Extracts ApplicationId, Kyc[].IndividualId, Documents[].RecordId, and AccountOpeningStatus.
  */
 export async function getApplicationStatus(
     applicationId: string
@@ -445,13 +448,38 @@ export async function getApplicationStatus(
         raw?.status ||
         "UNDER_REVIEW";
 
-    const primaryInd = Array.isArray(rd.Individuals) ? rd.Individuals[0] : undefined;
-    const primaryKyc = Array.isArray(rd.Kyc) ? rd.Kyc[0] : undefined;
-    const primaryIndividualId =
-        primaryKyc?.IndividualId ||
-        primaryInd?.Id ||
-        primaryInd?.IndividualId ||
-        undefined;
+    const rawKycList = Array.isArray(rd.Kyc) ? rd.Kyc : [];
+    const rawIndList = Array.isArray(rd.Individuals) ? rd.Individuals : [];
+
+    const kycIndividuals: Array<{ individualId: string; status?: string; link?: string }> =
+        rawKycList.length > 0
+            ? rawKycList
+                  .filter((k: any) => k?.IndividualId || k?.Id)
+                  .map((k: any) => ({
+                      individualId: String(k.IndividualId || k.Id),
+                      status: k.Status ? String(k.Status) : undefined,
+                      link: k.Link ? String(k.Link) : undefined,
+                  }))
+            : rawIndList
+                  .filter((i: any) => i?.Id || i?.IndividualId)
+                  .map((i: any) => ({
+                      individualId: String(i.Id || i.IndividualId),
+                      status: i.KycStatus || i.Status ? String(i.KycStatus || i.Status) : undefined,
+                  }));
+
+    const documents: Array<{ recordId: string; documentType?: string; status?: string }> = (
+        Array.isArray(rd.Documents) ? rd.Documents : []
+    )
+        .filter((d: any) => d?.RecordId || d?.Id)
+        .map((d: any) => ({
+            recordId: String(d.RecordId || d.Id),
+            documentType: d.DocumentType ? String(d.DocumentType) : undefined,
+            status: d.Status ? String(d.Status) : undefined,
+        }));
+
+    const primaryInd = rawIndList[0];
+    const primaryKyc = rawKycList[0];
+    const primaryIndividualId = kycIndividuals[0]?.individualId;
 
     const kycStatus =
         rd.KycStatus ||
@@ -474,7 +502,10 @@ export async function getApplicationStatus(
     return {
         applicationId: rd.ApplicationId || rd.Id || applicationId,
         applicationNo: rd.ApplicationNo || undefined,
-        primaryIndividualId: primaryIndividualId ? String(primaryIndividualId) : undefined,
+        primaryIndividualId,
+        kycIndividuals,
+        documents,
+        accountOpeningStatus: rd.AccountOpeningStatus || rd.accountOpeningStatus || undefined,
         status: String(status),
         kycStatus: kycStatus ? String(kycStatus) : undefined,
         message: reason ? String(reason) : undefined,
@@ -522,6 +553,56 @@ export async function simulateKycStatus(
 }
 
 /**
+ * POST /simulate/document-status
+ * Simulates a document status change in FV Bank Sandbox and fires
+ * document.missing (2), document.approved (3), or document.rejected (4) webhook.
+ */
+export async function simulateDocumentStatus(
+    recordId: string,
+    status: FvSimulationStatusCode,
+    remark?: string
+): Promise<any> {
+    return gmaRequest<any>("POST", "/simulate/document-status", {
+        Id: recordId,
+        Status: status,
+        ...(remark ? { Remark: remark } : {}),
+    });
+}
+
+/**
+ * POST /simulate/sanction-status
+ * Sets the sandbox sanctions screening verdict (no webhook fired).
+ */
+export async function simulateSanctionStatus(
+    applicationId: string,
+    status: FvSimulationStatusCode,
+    options?: { individualId?: string; remark?: string }
+): Promise<any> {
+    return gmaRequest<any>("POST", "/simulate/sanction-status", {
+        Id: applicationId,
+        Status: status,
+        ...(options?.individualId ? { IndividualId: options.individualId } : {}),
+        ...(options?.remark ? { Remark: options.remark } : {}),
+    });
+}
+
+/**
+ * POST /simulate/risk-status
+ * Sets the sandbox risk assessment verdict (no webhook fired).
+ */
+export async function simulateRiskStatus(
+    applicationId: string,
+    status: FvSimulationStatusCode,
+    remark?: string
+): Promise<any> {
+    return gmaRequest<any>("POST", "/simulate/risk-status", {
+        Id: applicationId,
+        Status: status,
+        ...(remark ? { Remark: remark } : {}),
+    });
+}
+
+/**
  * POST /simulate/create-account
  * Triggers sandbox account opening once form, documents, KYC, sanctions,
  * and risk are all approved.
@@ -530,4 +611,85 @@ export async function simulateCreateAccount(applicationId: string): Promise<any>
     return gmaRequest<any>("POST", "/simulate/create-account", {
         Id: applicationId,
     });
+}
+
+export interface SandboxSequenceStepResult {
+    step: string;
+    targetId: string;
+    ok: boolean;
+    response?: any;
+    error?: string;
+}
+
+/**
+ * Executes the full FV Bank Sandbox approval sequence:
+ *   1. POST /simulate/form-status (3)
+ *   2. POST /simulate/kyc-status (3) for each Kyc[].IndividualId
+ *   3. POST /simulate/document-status (3) for each Documents[].RecordId
+ *   4. POST /simulate/sanction-status (3) for business + individuals
+ *   5. POST /simulate/risk-status (3)
+ *   6. POST /simulate/create-account
+ */
+export async function runSandboxApprovalSequence(
+    applicationId: string,
+    remark = "Approved via PapaEgo Admin"
+): Promise<{
+    applicationId: string;
+    steps: SandboxSequenceStepResult[];
+    createAccountResponse?: any;
+}> {
+    const steps: SandboxSequenceStepResult[] = [];
+    const detail = await getApplicationStatus(applicationId);
+
+    const runStep = async (step: string, targetId: string, fn: () => Promise<any>) => {
+        try {
+            const response = await fn();
+            steps.push({ step, targetId, ok: true, response });
+            return response;
+        } catch (err: any) {
+            steps.push({ step, targetId, ok: false, error: err?.message || String(err) });
+            return null;
+        }
+    };
+
+    // 1. Form approval
+    await runStep("form-status", applicationId, () =>
+        simulateFormStatus(applicationId, 3, remark)
+    );
+
+    // 2. KYC approval for each individual/UBO
+    for (const ind of detail.kycIndividuals || []) {
+        await runStep("kyc-status", ind.individualId, () =>
+            simulateKycStatus(ind.individualId, 3, remark)
+        );
+    }
+
+    // 3. Document approval for each document
+    for (const doc of detail.documents || []) {
+        await runStep("document-status", doc.recordId, () =>
+            simulateDocumentStatus(doc.recordId, 3, remark)
+        );
+    }
+
+    // 4. Sanctions approval (business + individuals)
+    await runStep("sanction-status:business", applicationId, () =>
+        simulateSanctionStatus(applicationId, 3, { remark })
+    );
+    for (const ind of detail.kycIndividuals || []) {
+        await runStep("sanction-status:individual", ind.individualId, () =>
+            simulateSanctionStatus(applicationId, 3, { individualId: ind.individualId, remark })
+        );
+    }
+
+    // 5. Risk assessment approval
+    await runStep("risk-status", applicationId, () =>
+        simulateRiskStatus(applicationId, 3, remark)
+    );
+
+    // 6. Request account creation
+    const createAccountResponse = await runStep("create-account", applicationId, () =>
+        simulateCreateAccount(applicationId)
+    );
+
+    return { applicationId, steps, createAccountResponse };
 }
