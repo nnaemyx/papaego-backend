@@ -9,6 +9,7 @@ export async function createOrganization(ownerId: string, data: {
     businessType: string;
     countryOfRegistration: string;
     registrationNumber?: string;
+    taxIdentification?: string;
     industry: string;
     businessAddress: string;
     city: string;

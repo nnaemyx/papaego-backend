@@ -940,6 +940,7 @@ model Organization {
   businessType          String // LLC, CORPORATION, SOLE_PROPRIETOR, PARTNERSHIP, NGO, OTHER
   countryOfRegistration String
   registrationNumber    String?
+  taxIdentification     String?
   industry              String
   businessAddress       String
   city                  String

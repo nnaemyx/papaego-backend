@@ -115,12 +115,14 @@ export async function submitOrganizationToFvBank(req: Request, res: Response, ne
 
             const fvAppRes = await submitBusinessPlusApplication({
                 partnerReferenceId: org.id,
+                preFillForm: false,
                 business: {
                     businessName: org.businessName,
                     businessRegistrationNumber: org.registrationNumber || undefined,
                     countryOfRegistration: org.countryOfRegistration,
                     businessType: org.businessType,
                     industry: org.industry || undefined,
+                    taxIdentification: org.taxIdentification || undefined,
                     businessAddress: org.businessAddress || org.countryOfRegistration,
                 },
                 primaryContact: {
@@ -139,6 +141,7 @@ export async function submitOrganizationToFvBank(req: Request, res: Response, ne
                 where: { organizationId: org.id },
                 update: {
                     fvBankApplicationId: fvApplicationId,
+                    taxIdentification: org.taxIdentification || undefined,
                     status: "PROCESSING",
                 },
                 create: {
@@ -147,6 +150,7 @@ export async function submitOrganizationToFvBank(req: Request, res: Response, ne
                     registrationNumber: org.registrationNumber || `REG-${org.id.slice(-6)}`,
                     countryOfIncorporation: org.countryOfRegistration,
                     businessAddress: org.businessAddress || org.countryOfRegistration,
+                    taxIdentification: org.taxIdentification || undefined,
                     directors: [],
                     ubos: [],
                     fvBankApplicationId: fvApplicationId,
@@ -161,11 +165,17 @@ export async function submitOrganizationToFvBank(req: Request, res: Response, ne
             kycLink = detail?.kycIndividuals?.[0]?.link;
         }
 
+        const onboardingPortalBase = (
+            process.env.FV_BANK_ONBOARDING_URL || "https://sandbox.gma-onboarding.fvbank.us"
+        ).replace(/\/$/, "");
+        const onboardingUrl = kycLink || onboardingPortalBase;
+
         res.json({
-            message: "Application submitted directly to FV Bank onboarding.",
+            message: "Compliance registration initiated.",
             fvBankApplicationId: fvApplicationId,
             fvBankStatus: fvStatus,
             kycLink,
+            onboardingUrl,
             isSimulation: fvApplicationId.startsWith("fv_app_"),
         });
     } catch (error) {

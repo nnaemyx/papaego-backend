@@ -29,7 +29,11 @@ export async function provisionManagedAccount(organizationId: string, userId: st
 
     // 2. Check if a valid managed account already exists
     const existing = await prisma.bankAccount.findUnique({ where: { organizationId } });
-    if (existing && existing.status === "ACTIVE" && existing.accountNumber !== "PENDING") {
+    const isPlaceholderAccount =
+        existing?.accountNumber === "PENDING" ||
+        existing?.accountNumber === "PENDING_FV_BANK_APPROVAL";
+
+    if (existing && existing.status === "ACTIVE" && !isPlaceholderAccount) {
         let existingProfile = await prisma.bankingProfile.findUnique({ where: { organizationId } });
         if (!existingProfile) {
             existingProfile = await prisma.bankingProfile.create({
@@ -60,7 +64,7 @@ export async function provisionManagedAccount(organizationId: string, userId: st
                 status: "PENDING_CREATION"
             }
         });
-    } else if (existing.status === "CLOSED" || (existing.status === "PENDING_CREATION" && existing.accountNumber === "PENDING")) {
+    } else if (existing.status === "CLOSED" || isPlaceholderAccount) {
         await prisma.bankAccount.update({
             where: { organizationId },
             data: {
@@ -168,8 +172,19 @@ export async function provisionManagedAccount(organizationId: string, userId: st
             }
         });
 
-        const bankingProfile = await tx.bankingProfile.create({
-            data: {
+        const bankingProfile = await tx.bankingProfile.upsert({
+            where: { organizationId: org.id },
+            update: {
+                bankAccountId: bankAccount.id,
+                bankName: bankAccount.bankName,
+                accountHolder: bankAccount.accountHolder,
+                maskedAccountNumber,
+                accountNumber: bankAccount.accountNumber,
+                routingNumber: bankAccount.routingNumber,
+                currency: bankAccount.currency,
+                status: accStatus
+            },
+            create: {
                 organizationId: org.id,
                 bankAccountId: bankAccount.id,
                 bankName: bankAccount.bankName,

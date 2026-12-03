@@ -27,6 +27,12 @@ import { fetch as undiciFetch } from "undici";
 export interface FvBusinessPlusApplicationPayload {
     /** PapaEgo's internal organization ID — stored as partner reference */
     partnerReferenceId: string;
+    /**
+     * When true, pre-fills business/signer fields via /v2/application/business/update.
+     * Keep false (default) for customer-initiated onboarding so FV Bank presents
+     * the full KYC/KYB, UBO, document upload, and signature forms instead of skipping them.
+     */
+    preFillForm?: boolean;
     business: {
         businessName: string;
         businessRegistrationNumber?: string;
@@ -214,113 +220,117 @@ export async function submitBusinessPlusApplication(
             `✅ [FV Bank Onboarding] Business Plus application created for "${payload.business.businessName}". Application ID: ${applicationId} (${applicationNo || "N/A"})`
         );
 
-        // Step 2 (best-effort): Fetch PrimaryIndividual.Id and pre-fill the Business Plus form
-        const detailRes = await gmaRequest<{
-            ResponseData?: { Individuals?: Array<{ Id?: string }> };
-        }>("GET", `/v2/application/business/detail/${encodeURIComponent(applicationId)}`).catch(() => null);
-        const primaryIndividualId = detailRes?.ResponseData?.Individuals?.[0]?.Id;
+        // Step 2: Only pre-fill /v2/application/business/update when explicitly requested.
+        // For customer-initiated onboarding, leave the form unsubmitted so FV Bank presents
+        // all KYC/KYB, beneficial ownership, compliance, document, and signature steps.
+        if (payload.preFillForm) {
+            const detailRes = await gmaRequest<{
+                ResponseData?: { Individuals?: Array<{ Id?: string }> };
+            }>("GET", `/v2/application/business/detail/${encodeURIComponent(applicationId)}`).catch(() => null);
+            const primaryIndividualId = detailRes?.ResponseData?.Individuals?.[0]?.Id;
 
-        const nameParts = (payload.primaryContact.fullName || "Primary Signer").trim().split(/\s+/);
-        const signerFirstName = nameParts[0] || "Primary";
-        const signerLastName = nameParts.slice(1).join(" ") || "Signer";
-        const countryCode = toIso2Country(payload.business.countryOfRegistration);
-        const addressObj = {
-            Street: payload.business.businessAddress || "123 Main Street",
-            BuildingNumber: "1",
-            City: "New York",
-            State: "NY",
-            PinCode: "10001",
-            Country: countryCode,
-        };
-        const rawPhoneDigits = (payload.primaryContact.phone || "").replace(/\D/g, "");
-        const fallbackPhone = () => `202555${String(Math.floor(1000 + Math.random() * 9000))}`;
-        const bizPhone = rawPhoneDigits.length >= 7 ? rawPhoneDigits.slice(-10) : fallbackPhone();
-        const indPhone = fallbackPhone();
+            const nameParts = (payload.primaryContact.fullName || "Primary Signer").trim().split(/\s+/);
+            const signerFirstName = nameParts[0] || "Primary";
+            const signerLastName = nameParts.slice(1).join(" ") || "Signer";
+            const countryCode = toIso2Country(payload.business.countryOfRegistration);
+            const addressObj = {
+                Street: payload.business.businessAddress || "123 Main Street",
+                BuildingNumber: "1",
+                City: "New York",
+                State: "NY",
+                PinCode: "10001",
+                Country: countryCode,
+            };
+            const rawPhoneDigits = (payload.primaryContact.phone || "").replace(/\D/g, "");
+            const fallbackPhone = () => `202555${String(Math.floor(1000 + Math.random() * 9000))}`;
+            const bizPhone = rawPhoneDigits.length >= 7 ? rawPhoneDigits.slice(-10) : fallbackPhone();
+            const indPhone = fallbackPhone();
 
-        await gmaRequest("POST", "/v2/application/business/update", {
-            Business: {
-                Id: applicationId,
-                Type: 1,
-                EntityType: "Limited_Liability_Company",
-                BusinessName: payload.business.businessName,
-                DoingBusinessAs: payload.business.businessName,
-                BusinessRegistrationCountry: countryCode,
-                BusinessRegistrationState: "NY",
-                BusinessRegistrationNumber: payload.business.businessRegistrationNumber || `REG-${payload.partnerReferenceId.slice(-6)}`,
-                BusinessTaxId: payload.business.taxIdentification || "12-3456789",
-                Ein: (payload.business.taxIdentification || "123456789").replace(/\D/g, "").slice(0, 9) || "123456789",
-                BusinessFormationDate: "20200101",
-                InOperation: true,
-                HasEntity: false,
-                BusinessIndustryType: "wholesale",
-                PrimaryBusinessActivities: payload.business.industry || "Cross-border trade and commercial operations.",
-                CustomerDescription: "Commercial and wholesale trade partners.",
-                BusSourceOfFunds: ["revenue_from_business_operations"],
-                BusSourceOfWealth: ["employment_compensation"],
-                BusPurposeOfAccount: "operational",
-                IllegalImmoralDisclosure: ["none_of_the_above"],
-                DepositLocations: ["usa"],
-                PaymentLocations: ["usa"],
-                CountriesOfOperations: [countryCode],
-                AnnualRevenue: "tier2",
-                ExpectedDepositVolumeTier: "low",
-                ExpectedPaymentVolumeTier: "low",
-                IsFinancialInstitution: false,
-                CustomersInSanctionedCountries: false,
-                HasSanctionedCountryExposure: false,
-                Website: false,
-                MobileCountryCode: 1,
-                MobilePhone: bizPhone,
-                SignerFirstName: signerFirstName,
-                SignerLastName: signerLastName,
-                Tnc: true,
-                AcceptDelarationAggrement: true,
-                Signature: payload.primaryContact.fullName || payload.business.businessName,
-                Address: addressObj,
-                AddressList: [
-                    { ...addressObj, Type: "MAILING" },
-                    { ...addressObj, Type: "REGISTERED" },
-                ],
-            },
-            ...(primaryIndividualId
-                ? {
-                      PrimaryIndividual: {
-                          Id: primaryIndividualId,
-                          FirstName: signerFirstName,
-                          LastName: signerLastName,
-                          MotherMaidenName: "NA",
-                          Dob: "19900101",
-                          Nationality: countryCode,
-                          CountryOfBirth: countryCode,
-                          Email: payload.primaryContact.email,
-                          MobileCountryCode: 1,
-                          MobilePhone: indPhone,
-                          TaxId: "TIN12345678",
-                          Ssn: "123456789",
-                          CountryOfIssuance: countryCode,
-                          IsPrimaryUser: true,
-                          IsShareHolder: true,
-                          PercentOwner: 100,
-                          IsAuthorizedUser: true,
-                          Role: "ceo",
-                          AccessType: "StdViewer",
-                          IsAuthorizedContact: true,
-                          IsAgentWithAttorneyPower: false,
-                          IsDirector: true,
-                          IsIndependentDirector: false,
-                          IsControlPerson: true,
-                          HaveControlOverEntity: true,
-                          SourceOfWealthList: ["employment_compensation"],
-                          Address: addressObj,
-                          MailingAddress: addressObj,
-                      },
-                  }
-                : {}),
-        }).catch((err: Error) => {
-            console.warn(
-                `⚠️  [FV Bank Onboarding] Form pre-fill warning for ${applicationId}: ${err.message}`
-            );
-        });
+            await gmaRequest("POST", "/v2/application/business/update", {
+                Business: {
+                    Id: applicationId,
+                    Type: 1,
+                    EntityType: "Limited_Liability_Company",
+                    BusinessName: payload.business.businessName,
+                    DoingBusinessAs: payload.business.businessName,
+                    BusinessRegistrationCountry: countryCode,
+                    BusinessRegistrationState: "NY",
+                    BusinessRegistrationNumber: payload.business.businessRegistrationNumber || `REG-${payload.partnerReferenceId.slice(-6)}`,
+                    BusinessTaxId: payload.business.taxIdentification || "12-3456789",
+                    Ein: (payload.business.taxIdentification || "123456789").replace(/\D/g, "").slice(0, 9) || "123456789",
+                    BusinessFormationDate: "20200101",
+                    InOperation: true,
+                    HasEntity: false,
+                    BusinessIndustryType: "wholesale",
+                    PrimaryBusinessActivities: payload.business.industry || "Cross-border trade and commercial operations.",
+                    CustomerDescription: "Commercial and wholesale trade partners.",
+                    BusSourceOfFunds: ["revenue_from_business_operations"],
+                    BusSourceOfWealth: ["employment_compensation"],
+                    BusPurposeOfAccount: "operational",
+                    IllegalImmoralDisclosure: ["none_of_the_above"],
+                    DepositLocations: ["usa"],
+                    PaymentLocations: ["usa"],
+                    CountriesOfOperations: [countryCode],
+                    AnnualRevenue: "tier2",
+                    ExpectedDepositVolumeTier: "low",
+                    ExpectedPaymentVolumeTier: "low",
+                    IsFinancialInstitution: false,
+                    CustomersInSanctionedCountries: false,
+                    HasSanctionedCountryExposure: false,
+                    Website: false,
+                    MobileCountryCode: 1,
+                    MobilePhone: bizPhone,
+                    SignerFirstName: signerFirstName,
+                    SignerLastName: signerLastName,
+                    Tnc: true,
+                    AcceptDelarationAggrement: true,
+                    Signature: payload.primaryContact.fullName || payload.business.businessName,
+                    Address: addressObj,
+                    AddressList: [
+                        { ...addressObj, Type: "MAILING" },
+                        { ...addressObj, Type: "REGISTERED" },
+                    ],
+                },
+                ...(primaryIndividualId
+                    ? {
+                          PrimaryIndividual: {
+                              Id: primaryIndividualId,
+                              FirstName: signerFirstName,
+                              LastName: signerLastName,
+                              MotherMaidenName: "NA",
+                              Dob: "19900101",
+                              Nationality: countryCode,
+                              CountryOfBirth: countryCode,
+                              Email: payload.primaryContact.email,
+                              MobileCountryCode: 1,
+                              MobilePhone: indPhone,
+                              TaxId: "TIN12345678",
+                              Ssn: "123456789",
+                              CountryOfIssuance: countryCode,
+                              IsPrimaryUser: true,
+                              IsShareHolder: true,
+                              PercentOwner: 100,
+                              IsAuthorizedUser: true,
+                              Role: "ceo",
+                              AccessType: "StdViewer",
+                              IsAuthorizedContact: true,
+                              IsAgentWithAttorneyPower: false,
+                              IsDirector: true,
+                              IsIndependentDirector: false,
+                              IsControlPerson: true,
+                              HaveControlOverEntity: true,
+                              SourceOfWealthList: ["employment_compensation"],
+                              Address: addressObj,
+                              MailingAddress: addressObj,
+                          },
+                      }
+                    : {}),
+            }).catch((err: Error) => {
+                console.warn(
+                    `⚠️  [FV Bank Onboarding] Form pre-fill warning for ${applicationId}: ${err.message}`
+                );
+            });
+        }
 
         const response: FvBusinessPlusApplicationResponse = {
             applicationId,

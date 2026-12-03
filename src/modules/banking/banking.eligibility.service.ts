@@ -81,7 +81,10 @@ export async function checkBankingEligibility(organizationId: string): Promise<E
 
     // No existing active managed bank account (ignore in-flight uncompleted placeholder)
     const existingAcc = org.bankAccount;
-    const isPendingPlaceholder = Boolean(existingAcc && existingAcc.status === "PENDING_CREATION" && existingAcc.accountNumber === "PENDING");
+    const isPendingPlaceholder = Boolean(
+        existingAcc &&
+        (existingAcc.accountNumber === "PENDING" || existingAcc.accountNumber === "PENDING_FV_BANK_APPROVAL")
+    );
     const noExistingActiveAccount = Boolean(!existingAcc || existingAcc.status === "CLOSED" || isPendingPlaceholder);
 
     // Build human-readable failure reasons
