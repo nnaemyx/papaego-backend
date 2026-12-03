@@ -68,39 +68,108 @@ export interface FvAccountStatusResponse {
     updatedAt: string;
 }
 
-export async function requestManagedAccount(payload: FvCreateAccountPayload): Promise<FvCreateAccountResponse> {
-    const timestamp = Date.now();
-    let gmaUserId: string | null = null;
-
-    try {
-        if (!fvBankGmaClient.isSimulationMode()) {
-            const users = await fvBankGmaClient.getUsers();
-            if (users && users.length > 0) {
-                const matched = users.find(u => u.email === payload.contactEmail) || users[0];
-                gmaUserId = matched.id;
-            }
-        }
-    } catch (err: any) {
-        console.warn(`[FV Bank Adapter] GMA users query notice: ${err.message}. Proceeding with provisioning.`);
+export async function lookupAccountFromGma(
+    contactEmail?: string,
+    companyName?: string
+): Promise<{
+    found: boolean;
+    fvAccountId?: string;
+    accountNumber?: string;
+    routingNumber?: string;
+    accountHolder?: string;
+    status?: string;
+}> {
+    if (fvBankGmaClient.isSimulationMode()) {
+        return { found: false };
     }
 
-    const isLive = !!gmaUserId && !gmaUserId.startsWith("usr_fv_papaego_");
-    const fvAccountId = gmaUserId || `fv_pending_${timestamp}_${Math.random().toString(36).slice(2, 8)}`;
+    try {
+        const normalizedEmail = (contactEmail || "").trim().toLowerCase();
+        const normalizedCompany = (companyName || "").trim().toLowerCase();
+
+        // 1. Search by email first, then fallback to unfiltered list
+        let users = normalizedEmail
+            ? await fvBankGmaClient.getUsers(normalizedEmail)
+            : await fvBankGmaClient.getUsers();
+
+        if ((!users || users.length === 0) && normalizedCompany) {
+            users = await fvBankGmaClient.getUsers(normalizedCompany);
+        }
+
+        if (!users || users.length === 0) {
+            users = await fvBankGmaClient.getUsers();
+        }
+
+        const matched = (users || []).find((u) => {
+            const uEmail = (u.email || "").trim().toLowerCase();
+            const uName = (u.name || "").trim().toLowerCase();
+            if (normalizedEmail && uEmail && uEmail === normalizedEmail) return true;
+            if (normalizedCompany && uName && uName === normalizedCompany) return true;
+            return false;
+        });
+
+        if (!matched || !matched.id || matched.id.startsWith("usr_fv_papaego_")) {
+            return { found: false };
+        }
+
+        let resolvedAccountNumber = matched.accountNumber;
+        let resolvedRoutingNumber = "021000021";
+
+        // 2. Fetch deposit instructions to get full ACH/Wire account & routing numbers if available
+        try {
+            const instr = await fvBankGmaClient.getDepositInstructions(matched.id);
+            if (instr.accountNumber && !instr.accountNumber.includes("*")) {
+                resolvedAccountNumber = instr.accountNumber;
+            } else if (!resolvedAccountNumber && instr.accountNumber) {
+                resolvedAccountNumber = instr.accountNumber;
+            }
+            if (instr.routingNumber) {
+                resolvedRoutingNumber = instr.routingNumber;
+            }
+        } catch {
+            // Deposit instructions may not be ready yet; fall back to matched.accountNumber / matched.id
+        }
+
+        const finalAccountNumber =
+            resolvedAccountNumber && !resolvedAccountNumber.includes("*")
+                ? resolvedAccountNumber
+                : resolvedAccountNumber || matched.id;
+
+        return {
+            found: true,
+            fvAccountId: matched.id,
+            accountNumber: finalAccountNumber,
+            routingNumber: resolvedRoutingNumber,
+            accountHolder: matched.name || companyName,
+            status: matched.status === "ACTIVE" ? "ACTIVE" : "PENDING_APPROVAL",
+        };
+    } catch (err: any) {
+        console.warn(`[FV Bank Adapter] GMA user lookup notice: ${err.message}`);
+        return { found: false };
+    }
+}
+
+export async function requestManagedAccount(payload: FvCreateAccountPayload): Promise<FvCreateAccountResponse> {
+    const timestamp = Date.now();
+    const gmaMatch = await lookupAccountFromGma(payload.contactEmail, payload.companyName);
+
+    const isLive = Boolean(gmaMatch.found && gmaMatch.fvAccountId);
+    const fvAccountId = gmaMatch.fvAccountId || `fv_pending_${timestamp}_${Math.random().toString(36).slice(2, 8)}`;
 
     return {
         fvAccountId,
-        accountNumber: isLive ? fvAccountId : "PENDING_FV_BANK_APPROVAL",
-        routingNumber: "021000021", // Official FV Bank U.S. Routing Number
-        accountHolder: payload.accountHolderName || payload.companyName || "Papa Ego Customer",
+        accountNumber: isLive ? (gmaMatch.accountNumber || fvAccountId) : "PENDING_FV_BANK_APPROVAL",
+        routingNumber: gmaMatch.routingNumber || "021000021", // Official FV Bank U.S. Routing Number
+        accountHolder: payload.accountHolderName || gmaMatch.accountHolder || payload.companyName || "Papa Ego Customer",
         bankName: "FV Bank",
         currency: "USD",
         country: "United States",
         swiftBic: "FVBKUS33XXX",
         accountReference: `REF-${timestamp.toString().slice(-6)}`,
-        status: isLive ? "ACTIVE" : "PENDING_APPROVAL",
+        status: isLive ? (gmaMatch.status || "ACTIVE") : "PENDING_APPROVAL",
         message: isLive
             ? "Managed U.S. bank account provisioned successfully via FV Bank GMA."
-            : "Account provisioning submitted — awaiting FV Bank approval. Account details will be populated via webhook once approved.",
+            : "Account provisioning submitted — awaiting FV Bank approval. Account details will be populated via webhook or sync once approved.",
         createdAt: new Date().toISOString()
     };
 }

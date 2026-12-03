@@ -53,9 +53,40 @@ export async function syncBankAccount(bankAccountId: string, syncType: BankAccou
         };
     }
 
+    const isPlaceholderAccount =
+        !bankAccount.accountNumber ||
+        bankAccount.accountNumber === "PENDING" ||
+        bankAccount.accountNumber === "PENDING_FV_BANK_APPROVAL";
+
+    // If accountNumber is still a placeholder, check FV Bank GMA for the provisioned user/account number
+    let resolvedAccountData: {
+        fvAccountId?: string;
+        accountNumber?: string;
+        routingNumber?: string;
+        maskedAccountNumber?: string;
+    } | null = null;
+
+    if (isPlaceholderAccount || bankAccount.status === "PENDING_CREATION") {
+        const org = await prisma.organization.findUnique({
+            where: { id: bankAccount.organizationId },
+            select: { contactEmail: true, businessName: true }
+        });
+        if (org) {
+            const gmaMatch = await FvBankBanking.lookupAccountFromGma(org.contactEmail, org.businessName);
+            if (gmaMatch.found && gmaMatch.accountNumber) {
+                resolvedAccountData = {
+                    fvAccountId: gmaMatch.fvAccountId,
+                    accountNumber: gmaMatch.accountNumber,
+                    routingNumber: gmaMatch.routingNumber || bankAccount.routingNumber,
+                    maskedAccountNumber: `•••• ${gmaMatch.accountNumber.slice(-4)}`
+                };
+            }
+        }
+    }
+
     let fvStatusRes: FvBankBanking.FvAccountStatusResponse;
     try {
-        fvStatusRes = await FvBankBanking.getAccountStatus(bankAccount.fvAccountId);
+        fvStatusRes = await FvBankBanking.getAccountStatus(resolvedAccountData?.fvAccountId || bankAccount.fvAccountId);
     } catch (err: any) {
         // Log sync failure
         await prisma.bankAccountSyncLog.create({
@@ -83,6 +114,10 @@ export async function syncBankAccount(bankAccountId: string, syncType: BankAccou
     let targetStatus: BankAccountStatus = statusMap[fvStatusRes.status] || bankAccount.status;
     if (fvStatusRes.isFrozen) targetStatus = "FROZEN";
     if (fvStatusRes.isSuspended) targetStatus = "SUSPENDED";
+    // Keep PENDING_CREATION if account number is still a placeholder and not explicitly frozen/suspended/closed
+    if (isPlaceholderAccount && !resolvedAccountData && targetStatus === "ACTIVE") {
+        targetStatus = bankAccount.status;
+    }
 
     const previousStatus = bankAccount.status;
     const wantsChange = targetStatus !== previousStatus;
@@ -110,19 +145,34 @@ export async function syncBankAccount(bankAccountId: string, syncType: BankAccou
     }
 
     const hasStatusChanged = wantsChange;
+    const hasAccountDetailsUpdated = Boolean(resolvedAccountData);
 
-    if (hasStatusChanged) {
-        // Apply status change atomically (account + profile + event).
+    if (hasStatusChanged || hasAccountDetailsUpdated) {
+        // Apply status and/or account number change atomically (account + profile + event).
         await prisma.$transaction(async (tx) => {
             await tx.bankAccount.update({
                 where: { id: bankAccount.id },
-                data: { status: targetStatus }
+                data: {
+                    status: targetStatus,
+                    ...(resolvedAccountData ? {
+                        fvAccountId: resolvedAccountData.fvAccountId || bankAccount.fvAccountId,
+                        accountNumber: resolvedAccountData.accountNumber,
+                        routingNumber: resolvedAccountData.routingNumber
+                    } : {})
+                }
             });
 
             if (bankAccount.bankingProfile) {
                 await tx.bankingProfile.update({
                     where: { id: bankAccount.bankingProfile.id },
-                    data: { status: targetStatus }
+                    data: {
+                        status: targetStatus,
+                        ...(resolvedAccountData ? {
+                            accountNumber: resolvedAccountData.accountNumber,
+                            routingNumber: resolvedAccountData.routingNumber,
+                            maskedAccountNumber: resolvedAccountData.maskedAccountNumber
+                        } : {})
+                    }
                 });
             }
 
@@ -130,12 +180,14 @@ export async function syncBankAccount(bankAccountId: string, syncType: BankAccou
                 data: {
                     bankAccountId: bankAccount.id,
                     organizationId: bankAccount.organizationId,
-                    event: "STATUS_CHANGE",
+                    event: hasAccountDetailsUpdated && !hasStatusChanged ? "BANKING_INFO_UPDATED" : "STATUS_CHANGE",
                     source: syncType === "WEBHOOK" ? "FV_BANK_WEBHOOK" : "SYNC",
                     statusFrom: previousStatus,
                     statusTo: targetStatus,
-                    details: `Account status updated via ${syncType} sync from ${previousStatus} to ${targetStatus}`,
-                    metadata: { fvStatusRes: fvStatusRes as any }
+                    details: hasAccountDetailsUpdated
+                        ? `Account details populated via ${syncType} sync (Acc: ${resolvedAccountData?.maskedAccountNumber})`
+                        : `Account status updated via ${syncType} sync from ${previousStatus} to ${targetStatus}`,
+                    metadata: { fvStatusRes: fvStatusRes as any, resolvedAccountData: resolvedAccountData as any }
                 }
             });
         });

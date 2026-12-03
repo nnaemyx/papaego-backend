@@ -214,8 +214,40 @@ export async function processBankingWebhook(
             return { success: true, webhookId: webhookRecord.id, applied: false, reason: "UNHANDLED_EVENT" };
         }
 
-        // 6a. Idempotency / replay: status already applied → no-op ack.
-        if (targetStatus === previousStatus) {
+        const isPlaceholderAccount =
+            !bankAccount.accountNumber ||
+            bankAccount.accountNumber === "PENDING" ||
+            bankAccount.accountNumber === "PENDING_FV_BANK_APPROVAL";
+
+        let incomingAccountNumber = normalizedPayload.accountNumber;
+        let incomingRoutingNumber = normalizedPayload.routingNumber;
+        let incomingFvAccountId = normalizedPayload.fvAccountId && !normalizedPayload.fvAccountId.startsWith("fv_pending_")
+            ? normalizedPayload.fvAccountId
+            : undefined;
+
+        // If webhook didn't include AccountNumber on ACCOUNT_CREATED/ACTIVATED, look it up from FV Bank GMA
+        if ((event === "ACCOUNT_CREATED" || event === "ACCOUNT_ACTIVATED") && isPlaceholderAccount && !incomingAccountNumber) {
+            const org = await prisma.organization.findUnique({
+                where: { id: bankAccount.organizationId },
+                select: { contactEmail: true, businessName: true }
+            });
+            if (org) {
+                const gmaMatch = await FvBankBanking.lookupAccountFromGma(org.contactEmail, org.businessName);
+                if (gmaMatch.found) {
+                    incomingAccountNumber = gmaMatch.accountNumber;
+                    incomingRoutingNumber = incomingRoutingNumber || gmaMatch.routingNumber;
+                    incomingFvAccountId = incomingFvAccountId || gmaMatch.fvAccountId;
+                }
+            }
+        }
+
+        const hasNewAccountDetails = Boolean(
+            (incomingAccountNumber && isPlaceholderAccount) ||
+            (incomingRoutingNumber && bankAccount.routingNumber === "PENDING")
+        );
+
+        // 6a. Idempotency / replay: status already applied AND no new account details → no-op ack.
+        if (targetStatus === previousStatus && !hasNewAccountDetails) {
             await markProcessed("Duplicate/replay: target status already applied.");
             return {
                 success: true,
@@ -227,7 +259,7 @@ export async function processBankingWebhook(
         }
 
         // 6b. Illegal transition → record + ack (do NOT corrupt state, do NOT retry).
-        if (!isValidBankTransition(previousStatus, targetStatus)) {
+        if (targetStatus !== previousStatus && !isValidBankTransition(previousStatus, targetStatus)) {
             await prisma.bankAccountEvent.create({
                 data: {
                     bankAccountId: bankAccount.id,
@@ -251,17 +283,35 @@ export async function processBankingWebhook(
             };
         }
 
-        // 6c. Apply status change atomically.
+        const finalAccountNumber = incomingAccountNumber || bankAccount.accountNumber;
+        const finalRoutingNumber = incomingRoutingNumber || bankAccount.routingNumber;
+        const finalMasked = finalAccountNumber && finalAccountNumber !== "PENDING" && finalAccountNumber !== "PENDING_FV_BANK_APPROVAL"
+            ? `•••• ${finalAccountNumber.slice(-4)}`
+            : undefined;
+
+        // 6c. Apply status change and/or account details atomically.
         await prisma.$transaction(async (tx) => {
             await tx.bankAccount.update({
                 where: { id: bankAccount!.id },
-                data: { status: targetStatus }
+                data: {
+                    status: targetStatus,
+                    ...(incomingFvAccountId ? { fvAccountId: incomingFvAccountId } : {}),
+                    ...(incomingAccountNumber ? { accountNumber: incomingAccountNumber } : {}),
+                    ...(incomingRoutingNumber ? { routingNumber: incomingRoutingNumber } : {}),
+                    ...(normalizedPayload.accountHolder ? { accountHolder: normalizedPayload.accountHolder } : {}),
+                }
             });
 
             if (bankAccount!.bankingProfile) {
                 await tx.bankingProfile.update({
                     where: { id: bankAccount!.bankingProfile.id },
-                    data: { status: targetStatus }
+                    data: {
+                        status: targetStatus,
+                        ...(incomingAccountNumber ? { accountNumber: incomingAccountNumber } : {}),
+                        ...(finalMasked ? { maskedAccountNumber: finalMasked } : {}),
+                        ...(incomingRoutingNumber ? { routingNumber: incomingRoutingNumber } : {}),
+                        ...(normalizedPayload.accountHolder ? { accountHolder: normalizedPayload.accountHolder } : {}),
+                    }
                 });
             }
 
@@ -273,7 +323,7 @@ export async function processBankingWebhook(
                     source: "FV_BANK_WEBHOOK",
                     statusFrom: previousStatus,
                     statusTo: targetStatus,
-                    details,
+                    details: finalMasked ? `${details} (Acc: ${finalMasked})` : details,
                     metadata: { webhookId: webhookRecord.id, payload: payload as any }
                 }
             });

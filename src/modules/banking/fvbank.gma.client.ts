@@ -32,6 +32,8 @@ export interface GmaUser {
     id: string;
     name: string;
     email: string;
+    accountNumber?: string;
+    username?: string;
     status: string;
     currency: string;
     createdAt: string;
@@ -336,10 +338,87 @@ export class FvBankGmaClient {
 
     /**
      * GET /users
-     * Retrieve list of corporate users under this partner account
+     * Retrieve list of corporate users under this partner account.
+     * Normalizes FV Bank's { ResponseCode, ResponseData: { Data: [...] } } PascalCase envelope.
      */
-    public async getUsers(): Promise<GmaUser[]> {
-        return this.request<GmaUser[]>("GET", "/users");
+    public async getUsers(searchTerm?: string): Promise<GmaUser[]> {
+        const query = searchTerm
+            ? `/users?pageNumber=1&pageSize=100&searchTerm=${encodeURIComponent(searchTerm)}`
+            : "/users?pageNumber=1&pageSize=100";
+        const raw = await this.request<any>("GET", query);
+
+        const list: any[] = Array.isArray(raw)
+            ? raw
+            : Array.isArray(raw?.ResponseData?.Data)
+                ? raw.ResponseData.Data
+                : Array.isArray(raw?.Data)
+                    ? raw.Data
+                    : Array.isArray(raw?.ResponseData)
+                        ? raw.ResponseData
+                        : [];
+
+        return list.map((u: any) => ({
+            id: String(u.Id ?? u.id ?? u.UserId ?? ""),
+            name: String(u.Name ?? u.name ?? ""),
+            email: String(u.Email ?? u.email ?? ""),
+            accountNumber: u.AccountNumber ?? u.accountNumber ?? undefined,
+            username: u.Username ?? u.username ?? undefined,
+            status: String(u.Status ?? u.status ?? "ACTIVE").toUpperCase(),
+            currency: String(u.Currency ?? u.currency ?? "USD"),
+            createdAt: String(u.CreationDate ?? u.createdAt ?? new Date().toISOString()),
+        })).filter(u => Boolean(u.id));
+    }
+
+    /**
+     * POST /users/search
+     * Search for a specific user by email, username, or account number.
+     */
+    public async searchUser(to: string, from?: string): Promise<any> {
+        const raw = await this.request<any>("POST", "/users/search", {
+            To: to,
+            ...(from ? { From: from } : {}),
+        });
+        return raw?.ResponseData ?? raw;
+    }
+
+    /**
+     * GET /deposit/deposit-instructions/{userId}
+     * Returns domestic wire, ACH, and SWIFT deposit instructions including account/routing numbers.
+     */
+    public async getDepositInstructions(userId: string): Promise<{
+        accountNumber?: string;
+        routingNumber?: string;
+        bankName?: string;
+        swiftBic?: string;
+        raw?: any;
+    }> {
+        const raw = await this.request<any>("GET", `/deposit/deposit-instructions/${encodeURIComponent(userId)}`);
+        const data = raw?.ResponseData ?? raw;
+        const groups: any[] = Array.isArray(data?.DepositInstructions) ? data.DepositInstructions : [];
+        const usdGroup = groups.find((g: any) => String(g.Currency || "").toUpperCase() === "USD") || groups[0];
+        const instructions: any[] = Array.isArray(usdGroup?.DepositInstructions) ? usdGroup.DepositInstructions : [];
+
+        // Prefer Domestic Wire / ACH over SWIFT for US account & routing numbers
+        const domestic =
+            instructions.find((i: any) => /ach|domestic/i.test(String(i.Type || i.Title || ""))) ||
+            instructions[0];
+
+        if (!domestic) {
+            return { raw: data };
+        }
+
+        const acct = domestic["Account number"] || domestic.AccountNumber || domestic.accountNumber;
+        const routing = domestic["Routing Number"] || domestic["ABA Routing Number"] || domestic.RoutingNumber || domestic.routingNumber;
+        const bankName = domestic["Bank Name"] || domestic.BankName;
+        const swiftBic = domestic.SWIFT || domestic.SwiftBic;
+
+        return {
+            accountNumber: acct ? String(acct) : undefined,
+            routingNumber: routing ? String(routing) : undefined,
+            bankName: bankName ? String(bankName) : undefined,
+            swiftBic: swiftBic ? String(swiftBic) : undefined,
+            raw: data,
+        };
     }
 
     /**
