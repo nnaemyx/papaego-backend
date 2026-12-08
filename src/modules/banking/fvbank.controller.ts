@@ -171,17 +171,24 @@ export async function provisionFvStablecoinWallet(req: Request, res: Response) {
         const userId = await resolveFvUserId(organizationId, fvUserId);
         const wallet = await fvBankGmaClient.createStablecoinWallet(userId, blockchain, currency);
 
-        if (organizationId && wallet.address) {
-            await prisma.bankAccount.updateMany({
-                where: { organizationId },
+        if (wallet.address) {
+            await prisma.auditLog.create({
                 data: {
+                    actorId: (req as any).user?.id || "SYSTEM",
+                    role: (req as any).user?.role || "CUSTOMER",
+                    action: "FV_BANK_STABLECOIN_WALLET_PROVISIONED",
+                    entity: "StablecoinWallet",
+                    entityId: organizationId || userId,
+                    ip: req.ip || "127.0.0.1",
                     metadata: {
-                        stablecoinAddress: wallet.address,
-                        stablecoinBlockchain: wallet.blockchain,
-                        stablecoinCurrency: wallet.currency,
+                        userId,
+                        organizationId: organizationId || null,
+                        address: wallet.address,
+                        blockchain: wallet.blockchain,
+                        currency: wallet.currency,
                         updatedAt: new Date().toISOString(),
                     }
-                } as any
+                }
             }).catch(() => {});
         }
 
@@ -193,6 +200,44 @@ export async function provisionFvStablecoinWallet(req: Request, res: Response) {
             status: wallet.address ? "ACTIVE" : "PROVISIONING",
             message: wallet.message || (wallet.address ? "Stablecoin wallet ready" : "Wallet address provisioning in progress"),
             raw: wallet.raw,
+        });
+    } catch (err: any) {
+        res.status(400).json({ error: err.message });
+    }
+}
+
+/** GET /banking/fvbank/stablecoin-wallet */
+export async function getFvStablecoinWallet(req: Request, res: Response) {
+    try {
+        const organizationId = req.query.organizationId as string | undefined;
+        const fvUserId = req.query.fvUserId as string | undefined;
+        const userId = await resolveFvUserId(organizationId, fvUserId);
+
+        const latest = await prisma.auditLog.findFirst({
+            where: {
+                action: "FV_BANK_STABLECOIN_WALLET_PROVISIONED",
+                entityId: organizationId || userId,
+            },
+            orderBy: { createdAt: "desc" },
+        });
+        const meta = (latest?.metadata || {}) as Record<string, any>;
+        if (meta.address) {
+            return res.json({
+                userId,
+                address: meta.address,
+                blockchain: meta.blockchain || "ETH",
+                currency: meta.currency || "USDC",
+                status: "ACTIVE",
+            });
+        }
+
+        return res.json({
+            userId,
+            address: null,
+            blockchain: "ETH",
+            currency: "USDC",
+            status: "NOT_PROVISIONED",
+            message: "Wallet address not yet available — trigger provisioning to request one.",
         });
     } catch (err: any) {
         res.status(400).json({ error: err.message });

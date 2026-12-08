@@ -21,7 +21,8 @@ import {
     simulateFvTransaction,
     listFvDepositTypes,
     createFvSandboxDeposit,
-    provisionFvStablecoinWallet
+    provisionFvStablecoinWallet,
+    getFvStablecoinWallet
 } from "./fvbank.controller";
 
 const router = Router();
@@ -44,6 +45,7 @@ router.post("/fvbank/transactions/execute", executeFvTransaction);
 router.post("/fvbank/transactions/simulate", simulateFvTransaction);
 router.get("/fvbank/deposit-types", listFvDepositTypes);
 router.post("/fvbank/sandbox-deposit", createFvSandboxDeposit);
+router.get("/fvbank/stablecoin-wallet", getFvStablecoinWallet);
 router.post("/fvbank/stablecoin-wallet", provisionFvStablecoinWallet);
 
 export default router;

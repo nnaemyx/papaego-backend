@@ -90,6 +90,116 @@ export async function processBankingWebhook(
         throw new Error("Invalid banking webhook HMAC signature");
     }
 
+    // 1b. Handle FV Bank GMA Transaction & Deposit Webhooks (TRANSACTION_*, DEPOSIT_*)
+    const rawAnyEarly = payload as any;
+    const txEventName = String(rawAnyEarly.Event || rawAnyEarly.event || "");
+    if (txEventName.startsWith("TRANSACTION_") || txEventName.startsWith("DEPOSIT_")) {
+        const txData = rawAnyEarly.Data || rawAnyEarly.data || {};
+        const txNumber = String(txData.TransactionNumber || "");
+        const deliveryId = String(rawAnyEarly.Id || "");
+        const fvUserId = String(txData.FromUserId || txData.ToUserId || "");
+
+        // Deduplicate by delivery UUID
+        if (deliveryId) {
+            const existingAudit = await prisma.auditLog.findFirst({
+                where: {
+                    action: { startsWith: "FV_BANK_WEBHOOK_" },
+                    metadata: { path: ["deliveryId"], equals: deliveryId } as any,
+                }
+            });
+            if (existingAudit) {
+                return { success: true, applied: false, duplicate: true, event: txEventName, transactionNumber: txNumber };
+            }
+        }
+
+        const matchedBank = fvUserId
+            ? await prisma.bankAccount.findFirst({ where: { fvAccountId: fvUserId } })
+            : null;
+
+        await prisma.auditLog.create({
+            data: {
+                actorId: "SYSTEM",
+                role: "ADMIN",
+                action: `FV_BANK_WEBHOOK_${txEventName}`,
+                entity: "Transaction",
+                entityId: txNumber || deliveryId || "UNKNOWN",
+                ip: "fvbank-webhook",
+                metadata: {
+                    deliveryId,
+                    event: txEventName,
+                    transactionNumber: txNumber,
+                    type: txData.Type,
+                    amount: txData.Amount,
+                    currency: txData.Currency,
+                    balance: txData.Balance,
+                    oldStatus: txData.OldStatus,
+                    newStatus: txData.NewStatus,
+                    fromUserId: txData.FromUserId,
+                    toUserId: txData.ToUserId,
+                    additionalData: txData.AdditionalData,
+                }
+            }
+        }).catch(() => {});
+
+        if (matchedBank) {
+            await prisma.bankAccountEvent.create({
+                data: {
+                    bankAccountId: matchedBank.id,
+                    organizationId: matchedBank.organizationId,
+                    event: txEventName,
+                    source: "FV_BANK_WEBHOOK",
+                    statusFrom: matchedBank.status,
+                    statusTo: matchedBank.status,
+                    details: `${txEventName}: ${txData.Type || "Transfer"} ${txData.Currency || "USD"} ${txData.Amount || ""} (${txNumber})`,
+                    metadata: txData,
+                }
+            }).catch(() => {});
+        }
+
+        // Sync matching Trade status if TransactionNumber is referenced in Trade.recipientDetails
+        if (txNumber) {
+            const newStatusUpper = String(txData.NewStatus || "").toUpperCase();
+            let tradeTarget: "UNDER_REVIEW" | "COMPLETED" | "CANCELLED" | null = null;
+            if (
+                txEventName === "DEPOSIT_AUTHORIZED" ||
+                (txEventName === "TRANSACTION_STATUS_UPDATED" && newStatusUpper === "COMPLETED")
+            ) {
+                tradeTarget = "COMPLETED";
+            } else if (
+                txEventName === "TRANSACTION_AUTHORIZED" ||
+                (txEventName === "TRANSACTION_STATUS_UPDATED" && (newStatusUpper === "IN PROCESS" || newStatusUpper === "BEGIN PROCESSING"))
+            ) {
+                tradeTarget = "UNDER_REVIEW";
+            } else if (
+                txEventName === "TRANSACTION_DENIED" ||
+                txEventName === "TRANSACTION_CANCELLED" ||
+                txEventName === "TRANSACTION_EXPIRED" ||
+                txEventName === "TRANSACTION_RETURNED" ||
+                txEventName === "DEPOSIT_DENIED" ||
+                txEventName === "DEPOSIT_CANCELLED" ||
+                txEventName === "DEPOSIT_EXPIRED" ||
+                (txEventName === "TRANSACTION_STATUS_UPDATED" && (newStatusUpper === "RETURNED" || newStatusUpper === "FAILED"))
+            ) {
+                tradeTarget = "CANCELLED";
+            }
+
+            if (tradeTarget) {
+                await prisma.trade.updateMany({
+                    where: { recipientDetails: { contains: txNumber } },
+                    data: { status: tradeTarget },
+                }).catch(() => {});
+            }
+        }
+
+        return {
+            success: true,
+            applied: true,
+            event: txEventName,
+            transactionNumber: txNumber,
+            balance: txData.Balance ?? null,
+        };
+    }
+
     // Normalize FV Bank GMA dot-notation events (e.g. "account.created") as well as internal enum names
     const rawAny = payload as any;
     const rawEvent = String(rawAny.event || rawAny.Event || "");
