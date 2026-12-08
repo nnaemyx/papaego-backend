@@ -969,6 +969,204 @@ export async function adminUploadFvBankDocument(req: Request, res: Response, nex
 }
 
 // ─────────────────────────────────────────────────────
+// POST /admin/organizations/:id/simulate-complete-onboarding
+// One-click Admin simulation: pushes to FV Bank (if needed), runs the 6-step
+// FV Bank Sandbox approval sequence, approves KYC/KYB, activates the
+// organization, and provisions the managed bank account.
+// ─────────────────────────────────────────────────────
+export async function adminSimulateCompleteOnboarding(req: Request, res: Response) {
+    try {
+        const { id } = req.params;
+        const adminId = (req as any).user?.id || "ADMIN";
+        const { remark } = (req.body || {}) as { remark?: string };
+
+        const org = await prisma.organization.findUnique({
+            where: { id },
+            include: {
+                owner: { select: { id: true, email: true, firstName: true, lastName: true, phone: true } },
+                kybRequest: true,
+                kycRequests: { orderBy: { createdAt: "desc" }, take: 1 },
+                qualification: true,
+                bankAccount: true,
+            }
+        });
+
+        if (!org) {
+            return res.status(404).json({ error: "Organization not found." });
+        }
+
+        const { fvBankGmaClient } = await import("../banking/fvbank.gma.client");
+        fvBankGmaClient.resetSimulation();
+
+        // 1. Ensure QualificationAssessment is QUALIFIED
+        if (!org.qualification || org.qualification.outcome === "NOT_QUALIFIED") {
+            await prisma.qualificationAssessment.upsert({
+                where: { organizationId: id },
+                create: {
+                    organizationId: id,
+                    hasInternationalPayments: true,
+                    expectedMonthlyVolume: 100000,
+                    countriesOfOperation: ["US", "NG"],
+                    outcome: "QUALIFIED",
+                    reviewNotes: "Approved via Admin onboarding simulation",
+                    reviewedAt: new Date(),
+                },
+                update: { outcome: "QUALIFIED", reviewedAt: new Date() },
+            });
+        }
+
+        // 2. Ensure KycRequest exists and is APPROVED
+        const latestKyc = org.kycRequests[0];
+        if (latestKyc) {
+            await prisma.kycRequest.update({
+                where: { id: latestKyc.id },
+                data: {
+                    status: "APPROVED",
+                    fvBankVerdict: "APPROVED",
+                    fvBankVerifiedAt: new Date(),
+                    reviewedAt: new Date(),
+                }
+            });
+        } else if (org.owner) {
+            await prisma.kycRequest.create({
+                data: {
+                    organizationId: id,
+                    userId: org.owner.id,
+                    fullName: `${org.owner.firstName} ${org.owner.lastName}`.trim() || org.businessName,
+                    dateOfBirth: new Date("1990-01-01"),
+                    email: org.owner.email || org.contactEmail,
+                    phone: org.contactPhone || org.owner.phone || "+12025550100",
+                    idType: "PASSPORT",
+                    nationality: org.countryOfRegistration || "NG",
+                    residentialAddress: org.countryOfRegistration || "N/A",
+                    status: "APPROVED",
+                    fvBankVerdict: "APPROVED",
+                    fvBankVerifiedAt: new Date(),
+                    submittedAt: new Date(),
+                    reviewedAt: new Date(),
+                }
+            });
+        }
+
+        // 3. Ensure KybRequest exists
+        let kyb = org.kybRequest;
+        if (!kyb) {
+            kyb = await prisma.kybRequest.create({
+                data: {
+                    organizationId: id,
+                    companyName: org.businessName,
+                    registrationNumber: org.registrationNumber || `REG-${id.slice(-6)}`,
+                    countryOfIncorporation: org.countryOfRegistration,
+                    businessAddress: org.countryOfRegistration,
+                    taxIdentification: "SIM-TAX-001",
+                    directors: [],
+                    ubos: [],
+                    status: "SUBMITTED",
+                    submittedAt: new Date(),
+                }
+            });
+        }
+
+        // 4. Push to FV Bank Sandbox if not already a live FV Bank application ID
+        let fvAppId = kyb.fvBankApplicationId || "";
+        if (!fvAppId || fvAppId.startsWith("dc_") || fvAppId.startsWith("fv_app_")) {
+            const directors: any[] = Array.isArray(kyb.directors) ? (kyb.directors as any[]) : [];
+            const ubos: any[] = Array.isArray(kyb.ubos) ? (kyb.ubos as any[]) : [];
+            const pushRes = await submitBusinessPlusApplication({
+                partnerReferenceId: org.id,
+                preFillForm: true,
+                business: {
+                    businessName: org.businessName,
+                    businessRegistrationNumber: org.registrationNumber || undefined,
+                    countryOfRegistration: org.countryOfRegistration,
+                    businessType: org.businessType,
+                    industry: org.industry || undefined,
+                    taxIdentification: kyb.taxIdentification || undefined,
+                    businessAddress: kyb.businessAddress || org.countryOfRegistration,
+                },
+                primaryContact: {
+                    fullName: org.owner
+                        ? `${org.owner.firstName} ${org.owner.lastName}`.trim()
+                        : org.authorizedRepName || org.businessName,
+                    email: org.contactEmail,
+                    phone: org.contactPhone || org.owner?.phone || undefined,
+                },
+                directors: directors.map((d: any) => ({
+                    fullName: d.name || d.fullName || "Director",
+                    role: "DIRECTOR" as const,
+                    email: d.email,
+                })),
+                ubos: ubos.map((u: any) => ({
+                    fullName: u.name || u.fullName || "UBO",
+                    role: "UBO" as const,
+                    email: u.email,
+                    ownershipPercentage: u.ownershipPercentage || u.percentage,
+                })),
+            });
+            fvAppId = pushRes.applicationId;
+        }
+
+        // 5. Run FV Bank 6-step sandbox sequence (best-effort)
+        let sequenceSteps: any[] = [];
+        if (fvAppId && !fvAppId.startsWith("fv_app_")) {
+            try {
+                const seq = await runSandboxApprovalSequence(fvAppId, remark || "Completed via PapaEgo Admin Simulation");
+                sequenceSteps = seq.steps;
+            } catch (seqErr: any) {
+                console.warn(`⚠️  [Admin Sim Onboarding] FV Bank sequence warning for ${fvAppId}:`, seqErr.message);
+            }
+        }
+
+        // 6. Approve KYB and Activate Organization in PapaEgo
+        await prisma.kybRequest.update({
+            where: { id: kyb.id },
+            data: {
+                fvBankApplicationId: fvAppId || kyb.fvBankApplicationId,
+                status: "APPROVED",
+                fvBankVerdict: "APPROVED",
+                fvBankVerifiedAt: new Date(),
+                reviewedAt: new Date(),
+            }
+        });
+
+        await prisma.organization.update({
+            where: { id },
+            data: { status: "ACTIVE" }
+        });
+
+        await recordStatusChange({
+            organizationId: id,
+            entityType: "ORGANIZATION",
+            fromStatus: org.status,
+            toStatus: "ACTIVE",
+            changedBy: adminId,
+            reason: remark || "Onboarding simulated & completed by Admin",
+        });
+
+        // 7. Provision managed bank account if missing
+        let bankAccount = org.bankAccount;
+        if (!bankAccount || bankAccount.status === "CLOSED") {
+            const prov = await provisionManagedAccount(id, org.ownerId).catch((err: Error) => {
+                console.warn("⚠️  [Admin Sim Onboarding] Bank provisioning warning:", err.message);
+                return null;
+            });
+            if (prov) bankAccount = prov.bankAccount;
+        }
+
+        return res.json({
+            message: `Onboarding simulated and completed for "${org.businessName}".`,
+            organizationStatus: "ACTIVE",
+            fvBankApplicationId: fvAppId || null,
+            sequenceSteps,
+            bankAccount,
+        });
+    } catch (error: any) {
+        console.error("[Admin] Simulate complete onboarding error:", error);
+        return res.status(400).json({ error: error.message || "Failed to simulate onboarding completion." });
+    }
+}
+
+// ─────────────────────────────────────────────────────
 // POST /admin/organizations/:id/fvbank-simulate
 // Sandbox-only: Trigger FV Bank compliance status simulation (form, document, kyc, create-account)
 // ─────────────────────────────────────────────────────

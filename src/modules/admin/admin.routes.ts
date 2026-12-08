@@ -82,6 +82,7 @@ import {
     simulateFvBankCompliance,
     adminGetFvBankStatus,
     adminUploadFvBankDocument,
+    adminSimulateCompleteOnboarding,
     deleteOrganization
 } from "./admin.organizations.controller";
 import {
@@ -191,6 +192,7 @@ router.post("/organizations/:id/compliance/sync-fvbank", syncFvBankCompliance);
 router.post("/organizations/:id/compliance/simulate-fvbank", simulateFvBankCompliance);
 router.get("/organizations/:id/fvbank-status", adminGetFvBankStatus);
 router.post("/organizations/:id/fvbank-documents", uploadToCloudinary.single("file"), adminUploadFvBankDocument);
+router.post("/organizations/:id/simulate-complete-onboarding", adminSimulateCompleteOnboarding);
 router.delete("/organizations/:id", deleteOrganization);
 
 // ── Wallet & Deposits (Admin) ────────────────────────────────────────────────
