@@ -555,6 +555,104 @@ export class FvBankGmaClient {
         return this.request<any>("GET", `/transactions/${userId}/${transactionId}`);
     }
 
+    /**
+     * Direct live request that surfaces real FV Bank API errors (used by sandbox
+     * simulation and stablecoin provisioning endpoints rather than masking errors).
+     */
+    public async liveRequest<T>(method: "GET" | "POST" | "PUT" | "DELETE", path: string, body?: unknown): Promise<T> {
+        const sessionToken = await this.getSessionToken();
+        if (this.isSimulation) {
+            throw new Error("FV Bank API in simulation mode — live gateway unavailable");
+        }
+        const res = await undiciFetch(`${this.baseUrl}${path}`, {
+            method,
+            headers: {
+                "Content-Type": "application/json",
+                "session-token": sessionToken,
+                "Accept": "application/json",
+            },
+            body: body ? JSON.stringify(body) : undefined,
+            ...(fvBankDispatcher ? { dispatcher: fvBankDispatcher } : {}),
+        });
+        const data: any = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            const errList = Array.isArray(data?.ResponseErrors)
+                ? data.ResponseErrors.map((e: any) => e?.CustomMessage || e?.Message || JSON.stringify(e)).join("; ")
+                : "";
+            const msg = errList || data?.message || data?.ResponseMessage || res.statusText;
+            throw new Error(`FV Bank GMA API error (${res.status} on ${path}): ${msg}`);
+        }
+        return data as T;
+    }
+
+    // ── Workstream 2: Sandbox Transaction Simulation & Deposit Rails ────────
+
+    /** POST /sandbox/transaction/accept — authorizes/accepts a pending sandbox transaction */
+    public async acceptSandboxTransaction(transactionNumber: string, comments = "sandbox accept"): Promise<{ message: string; raw: any }> {
+        const res = await this.liveRequest<any>("POST", "/sandbox/transaction/accept", {
+            TransactionNumber: transactionNumber,
+            Comments: comments,
+        });
+        return { message: res?.ResponseData?.Message || res?.ResponseMessage || "Accepted", raw: res };
+    }
+
+    /** POST /sandbox/transaction/deny — denies a pending sandbox transaction */
+    public async denySandboxTransaction(transactionNumber: string, comments = "sandbox deny"): Promise<{ message: string; raw: any }> {
+        const res = await this.liveRequest<any>("POST", "/sandbox/transaction/deny", {
+            TransactionNumber: transactionNumber,
+            Comments: comments,
+        });
+        return { message: res?.ResponseData?.Message || res?.ResponseMessage || "Denied", raw: res };
+    }
+
+    /** POST /sandbox/transaction/cancel — cancels a pending sandbox transaction */
+    public async cancelSandboxTransaction(transactionNumber: string, comments = "sandbox cancel"): Promise<{ message: string; raw: any }> {
+        const res = await this.liveRequest<any>("POST", "/sandbox/transaction/cancel", {
+            TransactionNumber: transactionNumber,
+            Comments: comments,
+        });
+        return { message: res?.ResponseData?.Message || res?.ResponseMessage || "Cancelled", raw: res };
+    }
+
+    /** GET /sandbox/deposit/depositTypes — lists allowed PaymentType values for sandbox deposits */
+    public async getSandboxDepositTypes(): Promise<any> {
+        return this.liveRequest<any>("GET", "/sandbox/deposit/depositTypes");
+    }
+
+    /** POST /sandbox/{userId}/deposit — creates a sandbox inbound deposit */
+    public async createSandboxDeposit(
+        userId: string,
+        payload: { PaymentType: string; Amount: string; [key: string]: any }
+    ): Promise<any> {
+        return this.liveRequest<any>("POST", `/sandbox/${userId}/deposit`, payload);
+    }
+
+    // ── Workstream 3: Stablecoin Customer Wallets ────────────────────────────
+
+    /**
+     * POST /users/{userId}/stablecoin/wallet
+     * Provisions a stablecoin wallet address for an ACTIVE FV Bank user.
+     * Documented combinations: USDC on ETH, PYUSD on ETH, PYUSD on SOLANA (plus USDT where enabled).
+     */
+    public async createStablecoinWallet(
+        userId: string,
+        blockchain: "ETH" | "SOLANA" = "ETH",
+        stablecoinCurrency: "USDC" | "PYUSD" | "USDT" = "USDC"
+    ): Promise<{ address: string; blockchain: string; currency: string; message?: string; raw: any }> {
+        const res = await this.liveRequest<any>("POST", `/users/${userId}/stablecoin/wallet`, {
+            Blockchain: blockchain,
+            StablecoinCurrency: stablecoinCurrency,
+        });
+        const data = res?.ResponseData || res;
+        return {
+            address: data?.Address || data?.address || "",
+            blockchain: data?.BlockChain || data?.Blockchain || blockchain,
+            currency: data?.Currency || data?.StablecoinCurrency || stablecoinCurrency,
+            message: data?.Message || res?.ResponseMessage,
+            raw: res,
+        };
+    }
+
     // ── Sandbox Deterministic Simulation Fallback ────────────────────────────
 
     private generateSimulationResponse<T>(method: string, path: string, body?: any): T {

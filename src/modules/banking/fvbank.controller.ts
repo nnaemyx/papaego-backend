@@ -1,0 +1,200 @@
+/**
+ * FV Bank GMA Live Operations Controller (Workstreams 2 & 3)
+ * ─────────────────────────────────────────────────────────────────────────────
+ * Exposes live FV Bank GMA endpoints for:
+ *  - Transaction preview / execution / sandbox simulation (accept, deny, cancel)
+ *  - Sandbox deposit types & deposit simulation
+ *  - Stablecoin customer wallet creation & address retrieval
+ * ─────────────────────────────────────────────────────────────────────────────
+ */
+
+import { Request, Response } from "express";
+import prisma from "../../config/db";
+import { fvBankGmaClient } from "./fvbank.gma.client";
+
+/** Helper: resolve the FV Bank userId for an organization (or fall back to master account) */
+async function resolveFvUserId(organizationId?: string, explicitUserId?: string): Promise<string> {
+    if (explicitUserId) return explicitUserId;
+    if (organizationId) {
+        const bankAcc = await prisma.bankAccount.findUnique({ where: { organizationId } });
+        if (bankAcc?.fvAccountId && !bankAcc.fvAccountId.startsWith("fv_acc_sim_")) {
+            return bankAcc.fvAccountId;
+        }
+    }
+    const usersRes: any = await fvBankGmaClient.getUsers();
+    const users = usersRes?.ResponseData?.Data || (Array.isArray(usersRes) ? usersRes : []);
+    const activeUser = users.find((u: any) => (u.Status || u.status) === "ACTIVE") || users[0];
+    if (!activeUser) {
+        throw new Error("No active FV Bank GMA user found.");
+    }
+    return String(activeUser.Id || activeUser.id);
+}
+
+/** POST /banking/fvbank/transactions/preview */
+export async function previewFvTransaction(req: Request, res: Response) {
+    try {
+        const { organizationId, fvUserId, ...payload } = req.body;
+        fvBankGmaClient.resetSimulation();
+        const userId = await resolveFvUserId(organizationId, fvUserId);
+        const result = payload.DestinationCurrency
+            ? await fvBankGmaClient.previewCrossBorderPayment(userId, payload)
+            : await fvBankGmaClient.previewPayment(userId, payload);
+        res.json({ userId, preview: result });
+    } catch (err: any) {
+        res.status(400).json({ error: err.message });
+    }
+}
+
+/** POST /banking/fvbank/transactions/execute */
+export async function executeFvTransaction(req: Request, res: Response) {
+    try {
+        const { organizationId, fvUserId, tradeId, ...payload } = req.body;
+        fvBankGmaClient.resetSimulation();
+        const userId = await resolveFvUserId(organizationId, fvUserId);
+        const result = payload.DestinationCurrency
+            ? await fvBankGmaClient.executeCrossBorderPayment(userId, payload)
+            : await fvBankGmaClient.executePayment(userId, payload);
+
+        if (tradeId) {
+            await prisma.trade.update({
+                where: { id: tradeId },
+                data: { status: "UNDER_REVIEW" }
+            }).catch(() => {});
+        }
+
+        res.status(201).json({ userId, transaction: result });
+    } catch (err: any) {
+        res.status(400).json({ error: err.message });
+    }
+}
+
+/**
+ * POST /banking/fvbank/transactions/simulate
+ * Body: { action: "accept" | "deny" | "cancel", transactionNumber: string, comments?: string, tradeId?: string }
+ */
+export async function simulateFvTransaction(req: Request, res: Response) {
+    try {
+        const { action, transactionNumber, comments, tradeId } = req.body;
+        if (!transactionNumber) {
+            return res.status(400).json({ error: "transactionNumber is required." });
+        }
+
+        fvBankGmaClient.resetSimulation();
+
+        let result: { message: string; raw: any };
+        switch (action) {
+            case "accept":
+                result = await fvBankGmaClient.acceptSandboxTransaction(transactionNumber, comments || "sandbox accept");
+                break;
+            case "deny":
+                result = await fvBankGmaClient.denySandboxTransaction(transactionNumber, comments || "sandbox deny");
+                break;
+            case "cancel":
+                result = await fvBankGmaClient.cancelSandboxTransaction(transactionNumber, comments || "sandbox cancel");
+                break;
+            default:
+                return res.status(400).json({ error: "Invalid action. Must be 'accept', 'deny', or 'cancel'." });
+        }
+
+        if (tradeId) {
+            const targetStatus = action === "accept" ? "COMPLETED" : "CANCELLED";
+            await prisma.trade.update({
+                where: { id: tradeId },
+                data: { status: targetStatus as any }
+            }).catch(() => {});
+        }
+
+        await prisma.auditLog.create({
+            data: {
+                actorId: (req as any).user?.id || "ADMIN",
+                role: (req as any).user?.role || "ADMIN",
+                action: `FV_BANK_SANDBOX_TX_${String(action).toUpperCase()}`,
+                entity: "Transaction",
+                entityId: transactionNumber,
+                ip: req.ip || "127.0.0.1",
+                metadata: { transactionNumber, action, message: result.message, tradeId }
+            }
+        }).catch(() => {});
+
+        res.json({ action, transactionNumber, message: result.message, data: result.raw });
+    } catch (err: any) {
+        res.status(400).json({ error: err.message });
+    }
+}
+
+/** GET /banking/fvbank/deposit-types */
+export async function listFvDepositTypes(_req: Request, res: Response) {
+    try {
+        fvBankGmaClient.resetSimulation();
+        const result = await fvBankGmaClient.getSandboxDepositTypes();
+        res.json(result);
+    } catch (err: any) {
+        res.status(400).json({ error: err.message });
+    }
+}
+
+/** POST /banking/fvbank/sandbox-deposit */
+export async function createFvSandboxDeposit(req: Request, res: Response) {
+    try {
+        const { organizationId, fvUserId, PaymentType, Amount, ...rest } = req.body;
+        if (!PaymentType || !Amount) {
+            return res.status(400).json({ error: "PaymentType and Amount are required." });
+        }
+        fvBankGmaClient.resetSimulation();
+        const userId = await resolveFvUserId(organizationId, fvUserId);
+        const result = await fvBankGmaClient.createSandboxDeposit(userId, {
+            PaymentType,
+            Amount: String(Amount),
+            ...rest,
+        });
+        res.status(201).json({ userId, deposit: result });
+    } catch (err: any) {
+        res.status(400).json({ error: err.message });
+    }
+}
+
+/**
+ * POST /banking/fvbank/stablecoin-wallet
+ * Provisions or retrieves a stablecoin wallet address (USDC/PYUSD on ETH/SOLANA).
+ * Body: { organizationId?: string, fvUserId?: string, blockchain?: "ETH" | "SOLANA", currency?: "USDC" | "PYUSD" | "USDT" }
+ */
+export async function provisionFvStablecoinWallet(req: Request, res: Response) {
+    try {
+        const {
+            organizationId,
+            fvUserId,
+            blockchain = "ETH",
+            currency = "USDC",
+        } = req.body;
+
+        fvBankGmaClient.resetSimulation();
+        const userId = await resolveFvUserId(organizationId, fvUserId);
+        const wallet = await fvBankGmaClient.createStablecoinWallet(userId, blockchain, currency);
+
+        if (organizationId && wallet.address) {
+            await prisma.bankAccount.updateMany({
+                where: { organizationId },
+                data: {
+                    metadata: {
+                        stablecoinAddress: wallet.address,
+                        stablecoinBlockchain: wallet.blockchain,
+                        stablecoinCurrency: wallet.currency,
+                        updatedAt: new Date().toISOString(),
+                    }
+                } as any
+            }).catch(() => {});
+        }
+
+        res.json({
+            userId,
+            address: wallet.address || null,
+            blockchain: wallet.blockchain,
+            currency: wallet.currency,
+            status: wallet.address ? "ACTIVE" : "PROVISIONING",
+            message: wallet.message || (wallet.address ? "Stablecoin wallet ready" : "Wallet address provisioning in progress"),
+            raw: wallet.raw,
+        });
+    } catch (err: any) {
+        res.status(400).json({ error: err.message });
+    }
+}

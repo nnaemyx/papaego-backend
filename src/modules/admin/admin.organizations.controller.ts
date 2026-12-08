@@ -7,12 +7,15 @@
  */
 
 import { Request, Response, NextFunction } from "express";
+import fs from "fs/promises";
 import prisma from "../../config/db";
 import { recordStatusChange, mapFvBankStatus } from "../compliance/status.service";
 import { provisionManagedAccount } from "../banking/banking.provisioning.service";
 import {
     submitBusinessPlusApplication,
     getApplicationStatus,
+    getApplicationDetail,
+    uploadApplicationDocument,
     simulateFormStatus,
     simulateKycStatus,
     simulateDocumentStatus,
@@ -835,10 +838,181 @@ export async function adminPushToFvBank(req: Request, res: Response, next: NextF
             message: `Business Plus application submitted to FV Bank for "${org.businessName}".`,
             fvBankApplicationId: fvAppRes.applicationId,
             fvBankStatus: fvAppRes.status,
+            kycUrl: fvAppRes.kycUrl,
+            requiredDocuments: fvAppRes.requiredDocuments || [],
             isSimulation: fvAppRes.applicationId.startsWith("fv_app_"),
         });
     } catch (error: any) {
         console.error(`[Admin] FV Bank Push failed with error:`, error);
+        res.status(400).json({ error: error.message });
+    }
+}
+
+// ─────────────────────────────────────────────────────
+// GET /admin/organizations/:id/fvbank-status
+// Fetches live Business Plus detail from FV Bank (Documents[], Kyc[], Asks[], ApplicationState)
+// ─────────────────────────────────────────────────────
+export async function adminGetFvBankStatus(req: Request, res: Response, next: NextFunction) {
+    try {
+        const { id } = req.params;
+        const org = await prisma.organization.findUnique({
+            where: { id },
+            include: { kybRequest: true, documents: { orderBy: { createdAt: "desc" } } },
+        });
+        if (!org) return res.status(404).json({ error: "Organization not found." });
+
+        const appId = org.kybRequest?.fvBankApplicationId;
+        if (!appId || appId.startsWith("dc_") || appId.startsWith("fv_app_")) {
+            return res.json({
+                organizationId: org.id,
+                fvBankApplicationId: appId || null,
+                live: false,
+                documents: [],
+                kyc: [],
+                asks: [],
+                localDocs: org.documents,
+            });
+        }
+
+        const { fvBankGmaClient } = await import("../banking/fvbank.gma.client");
+        fvBankGmaClient.resetSimulation();
+        const detail = await getApplicationDetail(appId);
+
+        res.json({
+            organizationId: org.id,
+            fvBankApplicationId: appId,
+            applicationNo: detail.ApplicationNo,
+            live: true,
+            applicationState: detail.ApplicationState || null,
+            accountOpeningStatus: detail.AccountOpeningStatus || null,
+            kyc: detail.Kyc || [],
+            documents: detail.Documents || [],
+            asks: detail.Asks || [],
+            individuals: detail.Individuals || [],
+            localDocs: org.documents,
+        });
+    } catch (error: any) {
+        res.status(400).json({ error: error.message });
+    }
+}
+
+// ─────────────────────────────────────────────────────
+// POST /admin/organizations/:id/fvbank-documents
+// Uploads a required compliance document to FV Bank for this organization
+// ─────────────────────────────────────────────────────
+export async function adminUploadFvBankDocument(req: Request, res: Response, next: NextFunction) {
+    try {
+        const { id } = req.params;
+        const { documentType, individualId } = req.body;
+        const file = (req as any).file;
+        const adminId = (req as any).user?.id || "ADMIN";
+
+        if (!file) return res.status(400).json({ error: "No file uploaded." });
+        if (!documentType) return res.status(400).json({ error: "documentType is required." });
+
+        const org = await prisma.organization.findUnique({
+            where: { id },
+            include: { kybRequest: true },
+        });
+        if (!org) return res.status(404).json({ error: "Organization not found." });
+
+        const appId = org.kybRequest?.fvBankApplicationId;
+        if (!appId || appId.startsWith("dc_") || appId.startsWith("fv_app_")) {
+            return res.status(400).json({ error: "Organization does not have a live FV Bank application yet." });
+        }
+
+        const fileUrl = file.path || file.secure_url || file.url || file.filename || `/uploads/${file.originalname}`;
+        let fileBuffer: Buffer;
+        if (file.buffer && Buffer.isBuffer(file.buffer)) {
+            fileBuffer = file.buffer;
+        } else if (/^https?:\/\//i.test(fileUrl)) {
+            const r = await fetch(fileUrl);
+            if (!r.ok) throw new Error(`Failed to fetch uploaded file (${r.status})`);
+            fileBuffer = Buffer.from(await r.arrayBuffer());
+        } else {
+            fileBuffer = await fs.readFile(fileUrl);
+        }
+
+        const { fvBankGmaClient } = await import("../banking/fvbank.gma.client");
+        fvBankGmaClient.resetSimulation();
+
+        const fvRes = await uploadApplicationDocument({
+            applicationId: appId,
+            type: documentType,
+            fileBuffer,
+            contentType: file.mimetype || "application/pdf",
+            individualId: individualId || undefined,
+        });
+
+        const doc = await prisma.verificationDocument.create({
+            data: {
+                organizationId: org.id,
+                kybRequestId: org.kybRequest?.id || null,
+                documentType,
+                fileUrl,
+                fileName: file.originalname,
+                fileSize: file.size,
+                mimeType: file.mimetype,
+                uploadedBy: adminId,
+                fvBankDocId: fvRes.documentId || null,
+            }
+        });
+
+        res.status(201).json({
+            message: `Document (${documentType}) uploaded to FV Bank.`,
+            document: doc,
+            fvBankDocumentId: fvRes.documentId || null,
+        });
+    } catch (error: any) {
+        res.status(400).json({ error: error.message });
+    }
+}
+
+// ─────────────────────────────────────────────────────
+// POST /admin/organizations/:id/fvbank-simulate
+// Sandbox-only: Trigger FV Bank compliance status simulation (form, document, kyc, create-account)
+// ─────────────────────────────────────────────────────
+export async function adminSimulateFvBankCompliance(req: Request, res: Response, next: NextFunction) {
+    try {
+        const { id } = req.params;
+        const { action, targetId, status = 3, remark } = req.body;
+
+        const org = await prisma.organization.findUnique({
+            where: { id },
+            include: { kybRequest: true },
+        });
+        if (!org) return res.status(404).json({ error: "Organization not found." });
+
+        const appId = org.kybRequest?.fvBankApplicationId;
+        if (!appId || appId.startsWith("dc_") || appId.startsWith("fv_app_")) {
+            return res.status(400).json({ error: "Organization does not have a live FV Bank application yet." });
+        }
+
+        const { fvBankGmaClient } = await import("../banking/fvbank.gma.client");
+        fvBankGmaClient.resetSimulation();
+
+        let result: any;
+        switch (action) {
+            case "form":
+                result = await simulateFormStatus(appId, Number(status) as 2 | 3 | 4, remark);
+                break;
+            case "document":
+                if (!targetId) return res.status(400).json({ error: "targetId (Documents[].RecordId) is required for document simulation." });
+                result = await simulateDocumentStatus(targetId, Number(status) as 2 | 3 | 4, remark);
+                break;
+            case "kyc":
+                if (!targetId) return res.status(400).json({ error: "targetId (Kyc[].IndividualId) is required for kyc simulation." });
+                result = await simulateKycStatus(targetId, Number(status) as 2 | 3 | 4, remark);
+                break;
+            case "create-account":
+                result = await simulateCreateAccount(appId);
+                break;
+            default:
+                return res.status(400).json({ error: "Invalid action. Must be one of: form, document, kyc, create-account." });
+        }
+
+        res.json({ message: `FV Bank sandbox simulation '${action}' executed.`, result });
+    } catch (error: any) {
         res.status(400).json({ error: error.message });
     }
 }

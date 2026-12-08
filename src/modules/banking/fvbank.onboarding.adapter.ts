@@ -66,11 +66,52 @@ export interface FvOfficerPayload {
     ownershipPercentage?: number;
 }
 
+export interface FvApplicationDocumentItem {
+    State: string;
+    NeedForFormExtraction?: boolean;
+    RecordType?: string;
+    RecordId?: string;
+    IndividualId?: string;
+    Title: string;
+    DocumentType: string;
+    DocumentLabel?: string;
+    Remark?: string;
+}
+
+export interface FvApplicationKycItem {
+    State: string;
+    IndividualId: string;
+    Title: string;
+    Link?: string;
+}
+
+export interface FvApplicationDetailData {
+    ApplicationId: string;
+    ApplicationNo?: string;
+    ApplicationType?: string;
+    AccountOpeningStatus?: string;
+    Business?: Record<string, any>;
+    Individuals?: Array<Record<string, any>>;
+    ApplicationState?: {
+        State: string;
+        RecordType?: string;
+        RecordId?: string;
+        Title?: string;
+        StatusChangedAt?: number;
+    };
+    Asks?: Array<Record<string, any>>;
+    Kyc?: FvApplicationKycItem[];
+    Documents?: FvApplicationDocumentItem[];
+}
+
 export interface FvBusinessPlusApplicationResponse {
     applicationId: string;
+    applicationNo?: string;
     status: "DRAFT" | "SUBMITTED" | "UNDER_REVIEW" | "APPROVED" | "REJECTED" | string;
     message?: string;
     submittedAt: string;
+    kycUrl?: string;
+    requiredDocuments?: FvApplicationDocumentItem[];
 }
 
 export interface FvOfficerResponse {
@@ -220,13 +261,18 @@ export async function submitBusinessPlusApplication(
             `✅ [FV Bank Onboarding] Business Plus application created for "${payload.business.businessName}". Application ID: ${applicationId} (${applicationNo || "N/A"})`
         );
 
+        const detailRes = await gmaRequest<{
+            ResponseData?: {
+                Individuals?: Array<{ Id?: string }>;
+                Kyc?: Array<{ Link?: string }>;
+                Documents?: FvApplicationDocumentItem[];
+            };
+        }>("GET", `/v2/application/business/detail/${encodeURIComponent(applicationId)}`).catch(() => null);
+
         // Step 2: Only pre-fill /v2/application/business/update when explicitly requested.
         // For customer-initiated onboarding, leave the form unsubmitted so FV Bank presents
         // all KYC/KYB, beneficial ownership, compliance, document, and signature steps.
         if (payload.preFillForm) {
-            const detailRes = await gmaRequest<{
-                ResponseData?: { Individuals?: Array<{ Id?: string }> };
-            }>("GET", `/v2/application/business/detail/${encodeURIComponent(applicationId)}`).catch(() => null);
             const primaryIndividualId = detailRes?.ResponseData?.Individuals?.[0]?.Id;
 
             const nameParts = (payload.primaryContact.fullName || "Primary Signer").trim().split(/\s+/);
@@ -334,11 +380,14 @@ export async function submitBusinessPlusApplication(
 
         const response: FvBusinessPlusApplicationResponse = {
             applicationId,
+            applicationNo,
             status: "SUBMITTED",
             message: applicationNo
                 ? `Business Plus application ${applicationNo} created in FV Bank Sandbox.`
                 : `Business Plus application created in FV Bank Sandbox.`,
             submittedAt: new Date().toISOString(),
+            kycUrl: (detailRes as any)?.ResponseData?.Kyc?.[0]?.Link,
+            requiredDocuments: (detailRes as any)?.ResponseData?.Documents || [],
         };
 
         // Step 3: Register directors and UBOs as officers
@@ -427,6 +476,20 @@ export interface FvBusinessPlusApplicationDetailResponse extends FvBusinessPlusA
     kycIndividuals?: Array<{ individualId: string; status?: string; link?: string }>;
     documents?: Array<{ recordId: string; documentType?: string; status?: string }>;
     accountOpeningStatus?: string;
+}
+
+/**
+ * Retrieve the full Business Plus application detail from FV Bank
+ * (ApplicationState, Kyc links, required Documents[], Asks, AccountOpeningStatus).
+ */
+export async function getApplicationDetail(
+    applicationId: string
+): Promise<FvApplicationDetailData> {
+    const res = await gmaRequest<{ ResponseData?: FvApplicationDetailData }>(
+        "GET",
+        `/v2/application/business/detail/${encodeURIComponent(applicationId)}`
+    );
+    return (res.ResponseData || (res as unknown as FvApplicationDetailData));
 }
 
 /**
@@ -702,4 +765,73 @@ export async function runSandboxApprovalSequence(
     );
 
     return { applicationId, steps, createAccountResponse };
+}
+
+/**
+ * Upload a compliance document directly to FV Bank Applications v2.
+ * Per GMA spec: POST /v2/application/document/upload?applicationId=...&type=...(&individualId=...)
+ * Body is raw binary file bytes with matching Content-Type (application/pdf | image/png | image/jpeg).
+ */
+export async function uploadApplicationDocument(params: {
+    applicationId: string;
+    type: string;
+    fileBuffer: Buffer;
+    contentType: string;
+    individualId?: string;
+}): Promise<{ documentId?: string; raw: any }> {
+    if (fvBankGmaClient.isSimulationMode()) {
+        throw new Error("FV Bank API in simulation mode — cannot upload document");
+    }
+
+    const baseUrl = (
+        process.env.FV_BANK_GMA_URL ||
+        process.env.FV_BANK_API_URL ||
+        "https://sandbox.gma-api.fvbank.us"
+    ).replace(/\/$/, "");
+
+    const sessionToken = await fvBankGmaClient.getSessionToken();
+    if (fvBankGmaClient.isSimulationMode()) {
+        throw new Error("FV Bank API in simulation mode after auth attempt — cannot upload document");
+    }
+
+    const qs = new URLSearchParams({
+        applicationId: params.applicationId,
+        type: params.type,
+    });
+    if (params.individualId) {
+        qs.set("individualId", params.individualId);
+    }
+
+    const allowedMime = ["application/pdf", "image/png", "image/jpeg"];
+    const normalizedMime = params.contentType === "image/jpg" ? "image/jpeg" : params.contentType;
+    const contentType = allowedMime.includes(normalizedMime) ? normalizedMime : "application/pdf";
+
+    const res = await undiciFetch(`${baseUrl}/v2/application/document/upload?${qs.toString()}`, {
+        method: "POST",
+        headers: {
+            "Content-Type": contentType,
+            "session-token": sessionToken,
+            "Accept": "application/json",
+        },
+        body: params.fileBuffer,
+        ...(fvBankDispatcher ? { dispatcher: fvBankDispatcher } : {}),
+    });
+
+    const data: any = await res.json().catch(() => ({}));
+    if (!res.ok) {
+        const errList = Array.isArray(data?.ResponseErrors)
+            ? data.ResponseErrors.map((e: any) => e?.CustomMessage || e?.Message || JSON.stringify(e)).join("; ")
+            : "";
+        const msg = errList || data?.message || data?.ResponseMessage || res.statusText;
+        throw new Error(`FV Bank Document Upload error (${res.status}): ${msg}`);
+    }
+
+    const documentId =
+        data?.ResponseData?.DocumentId ||
+        data?.ResponseData?.RecordId ||
+        data?.ResponseData?.Id ||
+        (typeof data?.ResponseData === "string" ? data.ResponseData : undefined);
+
+    console.log(`✅ [FV Bank Onboarding] Document uploaded (${params.type}) for app ${params.applicationId}: ${documentId || "OK"}`);
+    return { documentId, raw: data };
 }
