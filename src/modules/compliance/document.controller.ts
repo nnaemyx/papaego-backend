@@ -213,13 +213,31 @@ export async function uploadFvBankComplianceDocument(req: Request, res: Response
             individualId: individualId || undefined,
         });
 
+        const VALID_PRISMA_DOC_TYPES = new Set([
+            "PASSPORT", "NATIONAL_ID", "DRIVERS_LICENSE", "SELFIE",
+            "PROOF_OF_ADDRESS", "CERTIFICATE_OF_INCORPORATION",
+            "MEMORANDUM_OF_ASSOCIATION", "ARTICLES_OF_ASSOCIATION",
+            "TAX_ID_DOCUMENT", "DIRECTOR_ID", "UBO_DOCUMENT", "OTHER",
+        ]);
+        const mapFvDocType = (rawType: string) => {
+            if (VALID_PRISMA_DOC_TYPES.has(rawType)) return rawType as any;
+            const lower = rawType.toLowerCase();
+            if (lower.includes("tax")) return "TAX_ID_DOCUMENT" as any;
+            if (lower.includes("address")) return "PROOF_OF_ADDRESS" as any;
+            if (lower.includes("incorporation")) return "CERTIFICATE_OF_INCORPORATION" as any;
+            if (lower.includes("6ad1c4912571871d0d48e5a8")) return "ARTICLES_OF_ASSOCIATION" as any;
+            if (lower.includes("6ad1c4822571871d0d48e584")) return "DIRECTOR_ID" as any;
+            if (lower.includes("6ad1c4812571871d0d48e582")) return "UBO_DOCUMENT" as any;
+            return "OTHER" as any;
+        };
+
         const doc = await prisma.verificationDocument.create({
             data: {
                 organizationId: org.id,
                 kybRequestId: org.kybRequest?.id || null,
-                documentType,
+                documentType: mapFvDocType(documentType),
                 fileUrl,
-                fileName: file.originalname,
+                fileName: `[${documentType}] ${file.originalname}`,
                 fileSize: file.size,
                 mimeType: file.mimetype,
                 uploadedBy: userId,
