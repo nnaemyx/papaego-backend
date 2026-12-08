@@ -1069,46 +1069,52 @@ export async function adminSimulateCompleteOnboarding(req: Request, res: Respons
 
         // 4. Push to FV Bank Sandbox if not already a live FV Bank application ID
         let fvAppId = kyb.fvBankApplicationId || "";
+        let fvBankPushWarning: string | undefined;
         if (!fvAppId || fvAppId.startsWith("dc_") || fvAppId.startsWith("fv_app_")) {
             const directors: any[] = Array.isArray(kyb.directors) ? (kyb.directors as any[]) : [];
             const ubos: any[] = Array.isArray(kyb.ubos) ? (kyb.ubos as any[]) : [];
-            const pushRes = await submitBusinessPlusApplication({
-                partnerReferenceId: org.id,
-                preFillForm: true,
-                business: {
-                    businessName: org.businessName,
-                    businessRegistrationNumber: org.registrationNumber || undefined,
-                    countryOfRegistration: org.countryOfRegistration,
-                    businessType: org.businessType,
-                    industry: org.industry || undefined,
-                    taxIdentification: kyb.taxIdentification || undefined,
-                    businessAddress: kyb.businessAddress || org.countryOfRegistration,
-                },
-                primaryContact: {
-                    fullName: org.owner
-                        ? `${org.owner.firstName} ${org.owner.lastName}`.trim()
-                        : org.authorizedRepName || org.businessName,
-                    email: org.contactEmail,
-                    phone: org.contactPhone || org.owner?.phone || undefined,
-                },
-                directors: directors.map((d: any) => ({
-                    fullName: d.name || d.fullName || "Director",
-                    role: "DIRECTOR" as const,
-                    email: d.email,
-                })),
-                ubos: ubos.map((u: any) => ({
-                    fullName: u.name || u.fullName || "UBO",
-                    role: "UBO" as const,
-                    email: u.email,
-                    ownershipPercentage: u.ownershipPercentage || u.percentage,
-                })),
-            });
-            fvAppId = pushRes.applicationId;
+            try {
+                const pushRes = await submitBusinessPlusApplication({
+                    partnerReferenceId: org.id,
+                    preFillForm: true,
+                    business: {
+                        businessName: org.businessName,
+                        businessRegistrationNumber: org.registrationNumber || undefined,
+                        countryOfRegistration: org.countryOfRegistration,
+                        businessType: org.businessType,
+                        industry: org.industry || undefined,
+                        taxIdentification: kyb.taxIdentification || undefined,
+                        businessAddress: kyb.businessAddress || org.countryOfRegistration,
+                    },
+                    primaryContact: {
+                        fullName: org.owner
+                            ? `${org.owner.firstName} ${org.owner.lastName}`.trim()
+                            : org.authorizedRepName || org.businessName,
+                        email: org.contactEmail,
+                        phone: org.contactPhone || org.owner?.phone || undefined,
+                    },
+                    directors: directors.map((d: any) => ({
+                        fullName: d.name || d.fullName || "Director",
+                        role: "DIRECTOR" as const,
+                        email: d.email,
+                    })),
+                    ubos: ubos.map((u: any) => ({
+                        fullName: u.name || u.fullName || "UBO",
+                        role: "UBO" as const,
+                        email: u.email,
+                        ownershipPercentage: u.ownershipPercentage || u.percentage,
+                    })),
+                });
+                fvAppId = pushRes.applicationId;
+            } catch (pushErr: any) {
+                fvBankPushWarning = pushErr.message;
+                console.warn(`⚠️  [Admin Sim Onboarding] FV Bank push warning for "${org.businessName}": ${pushErr.message}`);
+            }
         }
 
         // 5. Run FV Bank 6-step sandbox sequence (best-effort)
         let sequenceSteps: any[] = [];
-        if (fvAppId && !fvAppId.startsWith("fv_app_")) {
+        if (fvAppId && !fvAppId.startsWith("dc_") && !fvAppId.startsWith("fv_app_")) {
             try {
                 const seq = await runSandboxApprovalSequence(fvAppId, remark || "Completed via PapaEgo Admin Simulation");
                 sequenceSteps = seq.steps;
@@ -1154,9 +1160,12 @@ export async function adminSimulateCompleteOnboarding(req: Request, res: Respons
         }
 
         return res.json({
-            message: `Onboarding simulated and completed for "${org.businessName}".`,
+            message: fvBankPushWarning
+                ? `Onboarding simulated and completed for "${org.businessName}" (FV Bank note: ${fvBankPushWarning}).`
+                : `Onboarding simulated and completed for "${org.businessName}".`,
             organizationStatus: "ACTIVE",
             fvBankApplicationId: fvAppId || null,
+            fvBankPushWarning: fvBankPushWarning || null,
             sequenceSteps,
             bankAccount,
         });
