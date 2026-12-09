@@ -44,6 +44,7 @@ import {
     linkCustomerToSupplier,
     unlinkCustomerFromSupplier,
     getSuppliersByCustomer,
+    pushSupplierToFvBank,
 } from "./admin.supplier.controller";
 import {
     getAdminTradeRequests,
@@ -150,6 +151,7 @@ router.patch("/suppliers/:id", updateSupplier);
 router.delete("/suppliers/:id", deleteSupplier);
 router.post("/suppliers/:id/link-customer", linkCustomerToSupplier);
 router.delete("/suppliers/:id/link-customer/:customerId", unlinkCustomerFromSupplier);
+router.post("/suppliers/:id/push-to-fvbank", pushSupplierToFvBank);
 
 // ── FX Rates CRUD ─────────────────────────────────────────────────────────────
 router.get("/fx-rates", getFxRates);

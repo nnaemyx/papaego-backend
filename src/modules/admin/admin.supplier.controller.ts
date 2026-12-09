@@ -107,19 +107,152 @@ export async function getSupplier(req: Request, res: Response) {
             },
         });
 
-        if (!supplier) return res.status(404).json({ error: "Supplier not found" });
+        if (supplier) {
+            return res.json({
+                ...supplier,
+                isCustomerInputted: false,
+                linkedCustomers: supplier.linkedCustomers.map((sc) => ({
+                    id: sc.customer.id,
+                    fullName: sc.customer.fullName,
+                    email: sc.customer.email,
+                })),
+            });
+        }
 
-        res.json({
-            ...supplier,
-            linkedCustomers: supplier.linkedCustomers.map((sc) => ({
-                id: sc.customer.id,
-                fullName: sc.customer.fullName,
-                email: sc.customer.email,
-            })),
+        // Fall back to customer-created Supplier record so Admin can view & push it to FV Bank
+        const personal = await prisma.supplier.findUnique({
+            where: { id: req.params.id },
+            include: {
+                customer: { select: { id: true, fullName: true, email: true } },
+            },
+        });
+
+        if (!personal) return res.status(404).json({ error: "Supplier not found" });
+
+        return res.json({
+            id: personal.id,
+            businessName: personal.beneficiaryName,
+            bankName: personal.bankName || "",
+            accountNumber: personal.accountNumber || personal.iban || "",
+            sector: "Personal (Customer Added)",
+            address: personal.address || "",
+            iban: personal.iban,
+            swiftBic: personal.swiftBic,
+            routingCode: personal.routingCode,
+            currency: personal.currency,
+            isCustomerInputted: true,
+            createdAt: personal.createdAt,
+            updatedAt: personal.updatedAt,
+            linkedCustomers: personal.customer
+                ? [{ id: personal.customer.id, fullName: personal.customer.fullName, email: personal.customer.email }]
+                : [],
         });
     } catch (error) {
         console.error("Error fetching supplier:", error);
         res.status(500).json({ error: "Failed to fetch supplier" });
+    }
+}
+
+/**
+ * POST /api/admin/suppliers/:id/push-to-fvbank
+ * Pushes either an AdminSupplier or a customer-created Supplier to FV Bank Sandbox
+ * as a Counterparty + Payment Instrument.
+ */
+export async function pushSupplierToFvBank(req: Request, res: Response) {
+    try {
+        const { id } = req.params;
+        const [adminSup, personalSup] = await Promise.all([
+            prisma.adminSupplier.findUnique({ where: { id } }),
+            prisma.supplier.findUnique({
+                where: { id },
+                include: { customer: { select: { userId: true } } },
+            }),
+        ]);
+
+        if (!adminSup && !personalSup) {
+            return res.status(404).json({ error: "Supplier not found" });
+        }
+
+        const name = adminSup ? adminSup.businessName : personalSup!.beneficiaryName;
+        const bankName = (adminSup ? adminSup.bankName : personalSup!.bankName) || "FV Bank";
+        const accountNumber = (adminSup ? adminSup.accountNumber : (personalSup!.accountNumber || personalSup!.iban)) || "000000000";
+        const addressStr = (adminSup ? adminSup.address : personalSup!.address) || "123 Trade Ave";
+        const routingNumber = personalSup?.routingCode || "021000021";
+        const swiftBic = personalSup?.swiftBic || undefined;
+        const currency = personalSup?.currency || "USD";
+
+        fvBankGmaClient.resetSimulation();
+
+        // Resolve live FV Bank GMA userId (check customer's org first, else active master GMA user)
+        let fvUserId: string | undefined;
+        if (personalSup?.customer?.userId) {
+            const member = await prisma.organizationMember.findFirst({
+                where: { userId: personalSup.customer.userId },
+                include: { organization: { include: { bankAccount: true } } },
+            });
+            const orgFvId = member?.organization?.bankAccount?.fvAccountId;
+            if (orgFvId && !orgFvId.startsWith("fv_pending_") && !orgFvId.startsWith("fv_acc_sim_")) {
+                fvUserId = orgFvId;
+            }
+        }
+
+        if (!fvUserId) {
+            const usersRes: any = await fvBankGmaClient.getUsers();
+            const users: any[] = usersRes?.ResponseData?.Data || (Array.isArray(usersRes) ? usersRes : []);
+            const activeUser = users.find((u: any) => (u.Status || u.status) === "ACTIVE") || users[0];
+            if (activeUser) fvUserId = String(activeUser.Id || activeUser.id);
+        }
+
+        if (!fvUserId || fvBankGmaClient.isSimulationMode()) {
+            return res.status(400).json({ error: "FV Bank GMA API unavailable or no active GMA user found." });
+        }
+
+        const cpty = await fvBankGmaClient.createCounterparty(fvUserId, {
+            name,
+            type: "CORPORATE",
+            country: "US",
+            address: { street: addressStr, city: "Miami", state: "FL", postalCode: "33101", country: "US" },
+            ...(personalSup?.iban ? { identification: { type: "IBAN", number: personalSup.iban } } : {}),
+        });
+
+        let instrumentId: string | null = null;
+        if (cpty?.counterpartyId && !cpty.counterpartyId.startsWith("cpty_fv_")) {
+            const inst = await fvBankGmaClient.createPaymentInstrument(fvUserId, cpty.counterpartyId, {
+                instrumentType: swiftBic ? "WIRE" : "ACH",
+                accountNumber,
+                routingNumber,
+                swiftBic,
+                bankName,
+                currency,
+                beneficiaryName: name,
+            }).catch((err: Error) => {
+                console.warn(`⚠️  [FV Bank Counterparty Instrument Warning] ${err.message}`);
+                return null;
+            });
+            instrumentId = inst?.instrumentId || null;
+        }
+
+        await prisma.auditLog.create({
+            data: {
+                actorId: (req as any).user?.id || "ADMIN",
+                role: "ADMIN",
+                action: "SUPPLIER_PUSHED_TO_FVBANK",
+                entity: adminSup ? "AdminSupplier" : "Supplier",
+                entityId: id,
+                ip: req.ip || "127.0.0.1",
+                metadata: { fvUserId, counterpartyId: cpty.counterpartyId, instrumentId, name },
+            },
+        }).catch(() => {});
+
+        return res.json({
+            message: `Supplier "${name}" pushed to FV Bank Sandbox as Counterparty (${cpty.counterpartyId}).`,
+            fvUserId,
+            counterpartyId: cpty.counterpartyId,
+            instrumentId,
+        });
+    } catch (error: any) {
+        console.error("Error pushing supplier to FV Bank:", error);
+        return res.status(400).json({ error: error.message || "Failed to push supplier to FV Bank" });
     }
 }
 
