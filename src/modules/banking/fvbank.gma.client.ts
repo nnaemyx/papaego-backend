@@ -82,6 +82,11 @@ export interface GmaPaymentInstrumentPayload {
     swiftBic?: string;
     bankName: string;
     bankAddress?: string;
+    bankCity?: string;
+    bankState?: string;
+    bankPostalCode?: string;
+    bankCountry?: string;
+    accountType?: "Checking" | "Saving";
     currency: string;
     beneficiaryName: string;
 }
@@ -493,13 +498,16 @@ export class FvBankGmaClient {
                 AccountNumber: payload.accountNumber,
                 ...(payload.routingNumber ? { RoutingNumber: payload.routingNumber } : {}),
                 ...(payload.swiftBic ? { SwiftBic: payload.swiftBic } : {}),
-                AccountType: "Checking",
+                AccountType: payload.accountType || "Checking",
                 BankName: payload.bankName,
-                BankAddress: payload.bankAddress || "N/A",
-                BankCountry: "US",
+                BankAddress: payload.bankAddress || "270 Park Avenue",
+                BankCity: payload.bankCity || "New York",
+                BankState: payload.bankState || "NY",
+                BankPostalCode: payload.bankPostalCode || "10017",
+                BankCountry: (payload.bankCountry || "US").slice(0, 2).toUpperCase(),
             },
         };
-        const response = await this.request<{ ResponseData?: string; instrumentId?: string }>(
+        const response = await this.liveRequest<{ ResponseData?: string; instrumentId?: string }>(
             "POST",
             `/counterparty/${userId}/counterparties/${counterpartyId}/instrument`,
             fvBankPayload

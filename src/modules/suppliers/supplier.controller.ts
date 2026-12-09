@@ -54,7 +54,13 @@ export const createSupplier = async (req: Request, res: Response) => {
             swiftBic,
             routingCode,
             currency,
-            address
+            address,
+            bankAddress,
+            bankCity,
+            bankState,
+            bankPostalCode,
+            bankCountry,
+            accountType,
         } = req.body;
 
         // Check for duplicate supplier under this customer
@@ -125,7 +131,13 @@ export const createSupplier = async (req: Request, res: Response) => {
                             accountNumber: accountNumber || iban || "N/A",
                             routingNumber: routingCode || "021000021",
                             swiftBic: swiftBic || undefined,
-                            bankName: bankName || "FV Bank",
+                            bankName: bankName || "Chase Bank",
+                            bankAddress: bankAddress || address || "270 Park Avenue",
+                            bankCity: bankCity || "New York",
+                            bankState: bankState || "NY",
+                            bankPostalCode: bankPostalCode || "10017",
+                            bankCountry: bankCountry || "US",
+                            accountType: accountType || "Checking",
                             currency: currency || "USD",
                             beneficiaryName
                         });

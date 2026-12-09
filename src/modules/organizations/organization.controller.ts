@@ -115,7 +115,7 @@ export async function submitOrganizationToFvBank(req: Request, res: Response, ne
 
             const fvAppRes = await submitBusinessPlusApplication({
                 partnerReferenceId: org.id,
-                preFillForm: false,
+                preFillForm: true,
                 business: {
                     businessName: org.businessName,
                     businessRegistrationNumber: org.registrationNumber || undefined,
