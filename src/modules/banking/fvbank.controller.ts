@@ -11,15 +11,42 @@
 import { Request, Response } from "express";
 import prisma from "../../config/db";
 import { fvBankGmaClient } from "./fvbank.gma.client";
+import { lookupAccountFromGma } from "./fvbank.banking.adapter";
 
 /** Helper: resolve the FV Bank userId for an organization (or fall back to master account) */
 async function resolveFvUserId(organizationId?: string, explicitUserId?: string): Promise<string> {
     if (explicitUserId) return explicitUserId;
     if (organizationId) {
         const bankAcc = await prisma.bankAccount.findUnique({ where: { organizationId } });
-        if (bankAcc?.fvAccountId && !bankAcc.fvAccountId.startsWith("fv_acc_sim_")) {
-            return bankAcc.fvAccountId;
+        const fvId = bankAcc?.fvAccountId;
+        if (fvId && !fvId.startsWith("fv_acc_sim_") && !fvId.startsWith("fv_pending_")) {
+            return fvId;
         }
+        // Try looking up the real ACTIVE user in FV Bank GMA by organization email/name
+        const org = await prisma.organization.findUnique({
+            where: { id: organizationId },
+            select: { contactEmail: true, businessName: true },
+        });
+        if (org) {
+            const match = await lookupAccountFromGma(org.contactEmail, org.businessName);
+            if (match.found && match.fvAccountId) {
+                if (bankAcc) {
+                    await prisma.bankAccount.update({
+                        where: { id: bankAcc.id },
+                        data: {
+                            fvAccountId: match.fvAccountId,
+                            ...(match.accountNumber ? { accountNumber: match.accountNumber } : {}),
+                            ...(match.routingNumber ? { routingNumber: match.routingNumber } : {}),
+                            status: "ACTIVE",
+                        },
+                    }).catch(() => {});
+                }
+                return match.fvAccountId;
+            }
+        }
+        throw new Error(
+            "This organization's FV Bank account is not yet ACTIVE in FV Bank Sandbox. Run the 6-step approval & Simulate Create Account first (and ensure required documents are uploaded & approved)."
+        );
     }
     const usersRes: any = await fvBankGmaClient.getUsers();
     const users = usersRes?.ResponseData?.Data || (Array.isArray(usersRes) ? usersRes : []);
