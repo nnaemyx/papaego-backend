@@ -328,3 +328,30 @@ export async function getFvBankBalance(_req: Request, res: Response) {
         res.status(400).json({ error: err.message });
     }
 }
+
+/**
+ * GET /banking/fvbank/transactions
+ * Fetches live transactions across all GMA partner users via POST /transactions
+ * so Admin can view and accept/deny/cancel transfers initiated on FV Bank.
+ */
+export async function listFvBankTransactions(req: Request, res: Response) {
+    try {
+        const pageNumber = Number(req.query.page || 1);
+        const pageSize = Number(req.query.limit || 25);
+        fvBankGmaClient.resetSimulation();
+        const result: any = await fvBankGmaClient.liveRequest("POST", "/transactions", {
+            PageNumber: pageNumber,
+            PageSize: pageSize,
+        });
+        const rd = result?.ResponseData || result || {};
+        res.json({
+            transactions: Array.isArray(rd.Data) ? rd.Data : [],
+            totalCount: rd.TotalCount ?? 0,
+            currentPage: rd.CurrentPage ?? pageNumber,
+            pageSize: rd.PageSize ?? pageSize,
+            fetchedAt: new Date().toISOString(),
+        });
+    } catch (err: any) {
+        res.status(400).json({ error: err.message });
+    }
+}
