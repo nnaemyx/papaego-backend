@@ -824,6 +824,7 @@ export async function adminPushToFvBank(req: Request, res: Response, next: NextF
 
         const fvAppRes = await submitBusinessPlusApplication({
             partnerReferenceId: org.id,
+            preFillForm: true,
             business: {
                 businessName:              org.businessName,
                 businessRegistrationNumber: org.registrationNumber || undefined,
