@@ -158,20 +158,26 @@ export async function createSupplier(req: Request, res: Response) {
 
         // Push to FV Bank GMA Sandbox as Counterparty & Payment Instrument
         try {
-            if (fvBankGmaClient.isSimulationMode()) {
-                console.log(`ℹ️  [FV Bank Sandbox] Skipping counterparty push for "${businessName}" — API in simulation mode (IP whitelist pending).`);
+            fvBankGmaClient.resetSimulation();
+            const usersRes: any = await fvBankGmaClient.getUsers();
+            const users: any[] = usersRes?.ResponseData?.Data || (Array.isArray(usersRes) ? usersRes : []);
+            const activeUser = users.find((u: any) => (u.Status || u.status) === "ACTIVE") || users[0];
+            const fvUserId = activeUser ? String(activeUser.Id || activeUser.id) : null;
+
+            if (!fvUserId || fvBankGmaClient.isSimulationMode()) {
+                console.log(`ℹ️  [FV Bank Sandbox] Skipping counterparty push for "${businessName}" — no live GMA user available.`);
             } else {
-                const fvUserId = "usr_fv_papaego_treasury_01";
                 const cpty = await fvBankGmaClient.createCounterparty(fvUserId, {
                     name: businessName,
                     type: "CORPORATE",
                     country: "US",
-                    address: { street: address || "N/A", country: "US" }
+                    address: { street: address || "123 Trade Ave", city: "Miami", state: "FL", postalCode: "33101", country: "US" }
                 });
                 if (cpty && cpty.counterpartyId) {
                     await fvBankGmaClient.createPaymentInstrument(fvUserId, cpty.counterpartyId, {
                         instrumentType: "ACH",
                         accountNumber: accountNumber,
+                        routingNumber: "021000021",
                         bankName: bankName,
                         currency: "USD",
                         beneficiaryName: businessName

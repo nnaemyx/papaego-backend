@@ -355,3 +355,56 @@ export async function listFvBankTransactions(req: Request, res: Response) {
         res.status(400).json({ error: err.message });
     }
 }
+
+/**
+ * POST /banking/fvbank/counterparties
+ * Creates a Counterparty (and optional Payment Instrument) directly in FV Bank GMA Sandbox.
+ */
+export async function createFvBankCounterparty(req: Request, res: Response) {
+    try {
+        const {
+            organizationId,
+            fvUserId,
+            name,
+            type = "CORPORATE",
+            country = "US",
+            address,
+            instrument,
+        } = req.body;
+
+        if (!name) {
+            return res.status(400).json({ error: "Counterparty name is required." });
+        }
+
+        fvBankGmaClient.resetSimulation();
+        const userId = await resolveFvUserId(organizationId, fvUserId);
+        const counterparty = await fvBankGmaClient.createCounterparty(userId, {
+            name,
+            type,
+            country,
+            address: address || { street: "123 Trade Ave", city: "Miami", state: "FL", postalCode: "33101", country },
+        });
+
+        let paymentInstrument = null;
+        if (instrument && counterparty.counterpartyId) {
+            paymentInstrument = await fvBankGmaClient.createPaymentInstrument(userId, counterparty.counterpartyId, {
+                instrumentType: instrument.instrumentType || "ACH",
+                accountNumber: instrument.accountNumber,
+                routingNumber: instrument.routingNumber,
+                swiftBic: instrument.swiftBic,
+                bankName: instrument.bankName || "FV Bank",
+                bankAddress: instrument.bankAddress,
+                currency: instrument.currency || "USD",
+                beneficiaryName: instrument.beneficiaryName || name,
+            });
+        }
+
+        res.status(201).json({
+            userId,
+            counterparty,
+            paymentInstrument,
+        });
+    } catch (err: any) {
+        res.status(400).json({ error: err.message });
+    }
+}

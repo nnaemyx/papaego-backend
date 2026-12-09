@@ -91,6 +91,7 @@ export const createSupplier = async (req: Request, res: Response) => {
         // with payment instruments (ACH or SWIFT wire rails).
         // Only attempt if the live API is accessible (skip in simulation mode).
         try {
+            fvBankGmaClient.resetSimulation();
             if (fvBankGmaClient.isSimulationMode()) {
                 console.log(`ℹ️  [FV Bank Sandbox] Skipping counterparty push for "${beneficiaryName}" — API in simulation mode (IP whitelist pending).`);
             } else {
@@ -98,16 +99,23 @@ export const createSupplier = async (req: Request, res: Response) => {
                     where: { userId },
                     include: { organization: { include: { bankAccount: true } } }
                 });
-                const fvUserId = member?.organization?.bankAccount?.fvAccountId;
+                let fvUserId = member?.organization?.bankAccount?.fvAccountId;
+                if (!fvUserId || fvUserId.startsWith("fv_pending_") || fvUserId.startsWith("fv_acc_sim_")) {
+                    // Fall back to main active GMA partner account so counterparty still registers in sandbox
+                    const usersRes: any = await fvBankGmaClient.getUsers();
+                    const users: any[] = usersRes?.ResponseData?.Data || (Array.isArray(usersRes) ? usersRes : []);
+                    const mainUser = users.find((u: any) => (u.Status || u.status) === "ACTIVE") || users[0];
+                    fvUserId = mainUser ? String(mainUser.Id || mainUser.id) : undefined;
+                }
 
-                if (!fvUserId || fvUserId.startsWith("fv_pending_")) {
-                    console.warn(`⚠️  [FV Bank Sandbox] No live FV Bank user ID for org. Skipping counterparty push for "${beneficiaryName}".`);
+                if (!fvUserId) {
+                    console.warn(`⚠️  [FV Bank Sandbox] No live FV Bank user ID found. Skipping counterparty push for "${beneficiaryName}".`);
                 } else {
                     const cpty = await fvBankGmaClient.createCounterparty(fvUserId, {
                         name: beneficiaryName,
                         type: "CORPORATE",
                         country: "US",
-                        address: { street: address || "N/A", country: "US" },
+                        address: { street: address || "123 Trade Ave", city: "Miami", state: "FL", postalCode: "33101", country: "US" },
                         identification: iban ? { type: "IBAN", number: iban } : undefined
                     });
 
@@ -115,7 +123,7 @@ export const createSupplier = async (req: Request, res: Response) => {
                         await fvBankGmaClient.createPaymentInstrument(fvUserId, cpty.counterpartyId, {
                             instrumentType: (swiftBic || iban) ? "WIRE" : "ACH",
                             accountNumber: accountNumber || iban || "N/A",
-                            routingNumber: routingCode || undefined,
+                            routingNumber: routingCode || "021000021",
                             swiftBic: swiftBic || undefined,
                             bankName: bankName || "FV Bank",
                             currency: currency || "USD",
