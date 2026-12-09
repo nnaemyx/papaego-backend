@@ -11,6 +11,7 @@ import fs from "fs/promises";
 import prisma from "../../config/db";
 import { recordStatusChange, mapFvBankStatus } from "../compliance/status.service";
 import { provisionManagedAccount } from "../banking/banking.provisioning.service";
+import { syncBankAccount } from "../banking/banking.sync.service";
 import {
     submitBusinessPlusApplication,
     getApplicationStatus,
@@ -511,6 +512,15 @@ export async function syncFvBankCompliance(req: Request, res: Response, next: Ne
             });
         }
 
+        // Also sync BankAccount from FV Bank GMA if one exists and is pending
+        const bankAcc = await prisma.bankAccount.findUnique({ where: { organizationId: id } });
+        if (bankAcc) {
+            (results as any).bankSync = await syncBankAccount(bankAcc.id, "MANUAL").catch((err: Error) => ({
+                synced: false,
+                error: err.message,
+            }));
+        }
+
         res.json({
             message: "FV Bank compliance status synchronized.",
             ...results
@@ -749,6 +759,33 @@ export async function adminProvisionBank(req: Request, res: Response, next: Next
         });
     } catch (error: any) {
         res.status(400).json({ error: error.message });
+    }
+}
+
+// ─────────────────────────────────────────────────────
+// POST /admin/organizations/:id/sync-bank
+// Synchronizes the organization's BankAccount with FV Bank GMA (resolves pending placeholders)
+// ─────────────────────────────────────────────────────
+export async function adminSyncBank(req: Request, res: Response) {
+    try {
+        const { id } = req.params;
+        const bankAcc = await prisma.bankAccount.findUnique({ where: { organizationId: id } });
+        if (!bankAcc) {
+            return res.status(404).json({ error: "No bank account found for this organization. Provision one first." });
+        }
+        const { fvBankGmaClient } = await import("../banking/fvbank.gma.client");
+        fvBankGmaClient.resetSimulation();
+        const result = await syncBankAccount(bankAcc.id, "MANUAL");
+        const updated = await prisma.bankAccount.findUnique({ where: { id: bankAcc.id } });
+        return res.json({
+            message: updated?.accountNumber && updated.accountNumber !== "PENDING_FV_BANK_APPROVAL"
+                ? `Bank account synced! Account Number: ${updated.accountNumber}`
+                : "Synced with FV Bank — account is still pending activation in FV Bank.",
+            bankAccount: updated,
+            ...result,
+        });
+    } catch (error: any) {
+        return res.status(400).json({ error: error.message });
     }
 }
 
