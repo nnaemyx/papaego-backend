@@ -270,3 +270,61 @@ export async function getFvStablecoinWallet(req: Request, res: Response) {
         res.status(400).json({ error: err.message });
     }
 }
+
+/**
+ * GET /banking/fvbank/balance
+ * Fetches live USD account balances from FV Bank GMA for the partner/master
+ * and any provisioned active sub-accounts.
+ */
+export async function getFvBankBalance(_req: Request, res: Response) {
+    try {
+        fvBankGmaClient.resetSimulation();
+        const usersRes: any = await fvBankGmaClient.liveRequest("GET", "/users?pageSize=50");
+        const users: any[] = usersRes?.ResponseData?.Data || (Array.isArray(usersRes) ? usersRes : []);
+
+        const accounts = await Promise.all(
+            users.map(async (u: any) => {
+                const userId = String(u.Id || u.id);
+                let availableBalance = Number(u.Balance || 0);
+                let currentBalance = availableBalance;
+                try {
+                    const balRes: any = await fvBankGmaClient.liveRequest(
+                        "POST",
+                        `/users/${userId}/accounts/USD/balance`
+                    );
+                    const rd = balRes?.ResponseData || balRes || {};
+                    if (rd.AvailableBalance !== undefined || rd.availableBalance !== undefined) {
+                        availableBalance = Number(rd.AvailableBalance ?? rd.availableBalance ?? availableBalance);
+                    }
+                    if (rd.Balance !== undefined || rd.currentBalance !== undefined) {
+                        currentBalance = Number(rd.Balance ?? rd.currentBalance ?? currentBalance);
+                    }
+                } catch {
+                    // fall back to u.Balance from /users
+                }
+                return {
+                    userId,
+                    name: u.Name || u.name,
+                    email: u.Email || u.email,
+                    accountNumber: u.AccountNumber || u.accountNumber,
+                    status: u.Status || u.status,
+                    isMainAccount: Boolean(u.IsMainAccount),
+                    currency: "USD",
+                    availableBalance,
+                    currentBalance,
+                };
+            })
+        );
+
+        const totalUsdBalance = accounts.reduce((sum, a) => sum + (Number.isFinite(a.availableBalance) ? a.availableBalance : 0), 0);
+        res.json({
+            currency: "USD",
+            totalUsdBalance,
+            accountCount: accounts.length,
+            accounts,
+            fetchedAt: new Date().toISOString(),
+        });
+    } catch (err: any) {
+        res.status(400).json({ error: err.message });
+    }
+}
