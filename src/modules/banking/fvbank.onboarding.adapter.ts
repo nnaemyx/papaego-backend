@@ -802,9 +802,20 @@ export async function uploadApplicationDocument(params: {
         qs.set("individualId", params.individualId);
     }
 
+    // Detect actual content from magic bytes so Content-Type always matches FV Bank's binary check
+    const buf = params.fileBuffer;
+    let detectedMime: string | null = null;
+    if (buf.length >= 4 && buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46) {
+        detectedMime = "application/pdf";
+    } else if (buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+        detectedMime = "image/png";
+    } else if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+        detectedMime = "image/jpeg";
+    }
+
     const allowedMime = ["application/pdf", "image/png", "image/jpeg"];
     const normalizedMime = params.contentType === "image/jpg" ? "image/jpeg" : params.contentType;
-    const contentType = allowedMime.includes(normalizedMime) ? normalizedMime : "application/pdf";
+    const contentType = detectedMime || (allowedMime.includes(normalizedMime) ? normalizedMime : "application/pdf");
 
     const res = await undiciFetch(`${baseUrl}/v2/application/document/upload?${qs.toString()}`, {
         method: "POST",
