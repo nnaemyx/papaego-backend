@@ -5,6 +5,7 @@ import * as FvBank from "./fvbank.adapter";
 import {
     getApplicationDetail,
     uploadApplicationDocument,
+    updateBusinessPlusApplication,
 } from "../banking/fvbank.onboarding.adapter";
 
 async function readUploadedFileBuffer(file: any, fileUrl: string): Promise<Buffer> {
@@ -249,6 +250,68 @@ export async function uploadFvBankComplianceDocument(req: Request, res: Response
             message: `Document (${documentType}) uploaded to FV Bank successfully.`,
             document: doc,
             fvBankDocumentId: fvRes.documentId || null,
+        });
+    } catch (error) {
+        next(error);
+    }
+}
+
+/**
+ * POST /compliance/fvbank/application
+ * Allows the authenticated customer to submit/update the full Business Plus +
+ * Primary Individual fields directly to FV Bank (/v2/application/business/update).
+ */
+export async function submitFvBankApplicationForm(req: Request, res: Response, next: NextFunction) {
+    try {
+        const userId = (req as any).user.id;
+        const { organizationId, business, primaryIndividual } = req.body;
+
+        if (!business?.businessName || !primaryIndividual?.firstName || !primaryIndividual?.lastName || !primaryIndividual?.email) {
+            return res.status(400).json({ error: "Business name and primary individual details are required." });
+        }
+
+        const membership = await prisma.organizationMember.findFirst({
+            where: organizationId ? { organizationId, userId } : { userId },
+        });
+        if (!membership) return res.status(403).json({ error: "Access denied." });
+
+        const org = await prisma.organization.findUnique({
+            where: { id: membership.organizationId },
+            include: { kybRequest: true },
+        });
+        if (!org) return res.status(404).json({ error: "Organization not found." });
+
+        const applicationId = org.kybRequest?.fvBankApplicationId;
+        if (!isLiveFvBankAppId(applicationId)) {
+            return res.status(400).json({ error: "Organization does not have a live FV Bank application yet. Please start onboarding first." });
+        }
+
+        await updateBusinessPlusApplication(applicationId, { business, primaryIndividual });
+
+        const formattedBizAddress = [
+            business.buildingNumber,
+            business.street,
+            business.city,
+            business.state,
+            business.postalCode,
+            business.country || business.countryOfRegistration,
+        ].filter(Boolean).join(", ");
+
+        await prisma.organization.update({
+            where: { id: org.id },
+            data: {
+                businessName: business.businessName,
+                ...(formattedBizAddress ? { businessAddress: formattedBizAddress } : {}),
+                ...(business.countryOfRegistration ? { country: business.countryOfRegistration } : {}),
+                ...(business.businessRegistrationNumber ? { registrationNumber: business.businessRegistrationNumber } : {}),
+                ...(business.taxIdentification ? { taxId: business.taxIdentification } : {}),
+            },
+        });
+
+        res.json({
+            success: true,
+            applicationId,
+            message: "Business Plus application details submitted to FV Bank successfully.",
         });
     } catch (error) {
         next(error);

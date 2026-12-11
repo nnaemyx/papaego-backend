@@ -8,7 +8,7 @@ import { uploadMiddleware } from "../../middlewares/upload.middleware";
 // Sprint 1: KYC / KYB / Compliance
 import { submitKyc, getKycStatus } from "./kyc.controller";
 import { submitKyb, getKybStatus } from "./kyb.controller";
-import { uploadDocument, getFvBankComplianceStatus, uploadFvBankComplianceDocument } from "./document.controller";
+import { uploadDocument, getFvBankComplianceStatus, uploadFvBankComplianceDocument, submitFvBankApplicationForm } from "./document.controller";
 import { getStatus, getHistory } from "./status.controller";
 import { handleFvBankWebhook } from "./webhook.controller";
 import { kycSubmitSchema, kybSubmitSchema, documentUploadSchema } from "./compliance.schema";
@@ -38,6 +38,7 @@ router.get("/kyb/status", auth, getKybStatus);
 router.post("/documents", auth, uploadMiddleware.single("file"), uploadDocument);
 router.get("/fvbank/status", auth, getFvBankComplianceStatus);
 router.post("/fvbank/documents", auth, uploadMiddleware.single("file"), uploadFvBankComplianceDocument);
+router.post("/fvbank/application", auth, submitFvBankApplicationForm);
 
 // ─────────────────────────────────────────────────────
 // AUTHENTICATED: Status & History
