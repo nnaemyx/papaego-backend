@@ -264,7 +264,7 @@ export async function uploadFvBankComplianceDocument(req: Request, res: Response
 export async function submitFvBankApplicationForm(req: Request, res: Response, next: NextFunction) {
     try {
         const userId = (req as any).user.id;
-        const { organizationId, business, primaryIndividual } = req.body;
+        const { organizationId, business, primaryIndividual, additionalPeople } = req.body;
 
         if (!business?.businessName || !primaryIndividual?.firstName || !primaryIndividual?.lastName || !primaryIndividual?.email) {
             return res.status(400).json({ error: "Business name and primary individual details are required." });
@@ -286,7 +286,7 @@ export async function submitFvBankApplicationForm(req: Request, res: Response, n
             return res.status(400).json({ error: "Organization does not have a live FV Bank application yet. Please start onboarding first." });
         }
 
-        await updateBusinessPlusApplication(applicationId, { business, primaryIndividual });
+        await updateBusinessPlusApplication(applicationId, { business, primaryIndividual, additionalPeople });
 
         const formattedBizAddress = [
             business.buildingNumber,

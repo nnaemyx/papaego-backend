@@ -115,6 +115,18 @@ export interface FvBusinessApplicationUpdatePayload {
         taxIdentification?: string;
         formationDate?: string; // YYYY-MM-DD or YYYYMMDD
         industryType?: string;
+        inOperation?: boolean;
+        isFinancialInstitution?: boolean;
+        hasWebsite?: boolean;
+        websiteUrl?: string;
+        countriesOfOperations?: string[];
+        sourceOfFunds?: string[];
+        sourceOfWealth?: string[];
+        illegalImmoralDisclosure?: string[];
+        depositLocations?: string[];
+        paymentLocations?: string[];
+        customersInSanctionedCountries?: boolean;
+        hasSanctionedCountryExposure?: boolean;
         primaryBusinessActivities?: string;
         customerDescription?: string;
         purposeOfAccount?: string;
@@ -127,15 +139,43 @@ export interface FvBusinessApplicationUpdatePayload {
         state?: string;
         postalCode?: string;
         country?: string;
+        registeredAddress?: {
+            buildingNumber?: string;
+            street?: string;
+            city?: string;
+            state?: string;
+            postalCode?: string;
+            country?: string;
+        };
+        mailingAddress?: {
+            buildingNumber?: string;
+            street?: string;
+            city?: string;
+            state?: string;
+            postalCode?: string;
+            country?: string;
+        };
         mobileCountryCode?: number;
         mobilePhone?: string;
+        landlinePhone?: string;
+        hasEntity?: boolean;
+        relatedEntities?: Array<{
+            relationship: string;
+            name: string;
+            countryOfIncorporation: string;
+            website?: string;
+            natureOfBusiness: string;
+            yearOfIncorporation: string;
+        }>;
         signature?: string;
     };
     primaryIndividual: {
         firstName: string;
+        middleName?: string;
         lastName: string;
         username: string;
         gender: "male" | "female" | "Gender_X";
+        motherMaidenName?: string;
         dateOfBirth: string; // YYYY-MM-DD or YYYYMMDD
         nationality: string;
         countryOfBirth: string;
@@ -147,7 +187,15 @@ export interface FvBusinessApplicationUpdatePayload {
         taxId?: string;
         ssn?: string;
         role?: string;
+        accessType?: string;
         ownershipPercentage?: number;
+        isShareHolder?: boolean;
+        isAuthorizedUser?: boolean;
+        isControlPerson?: boolean;
+        isDirector?: boolean;
+        isAuthorizedContact?: boolean;
+        isAgentWithAttorneyPower?: boolean;
+        sourceOfWealthList?: string[];
         buildingNumber?: string;
         street?: string;
         city?: string;
@@ -155,6 +203,14 @@ export interface FvBusinessApplicationUpdatePayload {
         postalCode?: string;
         country?: string;
     };
+    additionalPeople?: Array<{
+        fullName: string;
+        role: "DIRECTOR" | "UBO" | "AUTHORIZED_SIGNATORY";
+        email?: string;
+        nationality?: string;
+        dateOfBirth?: string;
+        ownershipPercentage?: number;
+    }>;
 }
 
 export interface FvBusinessPlusApplicationResponse {
@@ -528,12 +584,44 @@ export async function updateBusinessPlusApplication(
 
     const bizPhone = (input.business.mobilePhone || input.primaryIndividual.mobilePhone || "").replace(/\D/g, "").slice(-10) || "2025550101";
     const indPhone = (input.primaryIndividual.mobilePhone || "").replace(/\D/g, "").slice(-10) || bizPhone;
+    const landlineDigits = (input.business.landlinePhone || "").replace(/\D/g, "").slice(-10);
     const taxDigits = (input.business.taxIdentification || "123456789").replace(/\D/g, "").slice(0, 9) || "123456789";
+
+    const regAddressObj = input.business.registeredAddress?.street
+        ? {
+              Street: input.business.registeredAddress.street,
+              BuildingNumber: input.business.registeredAddress.buildingNumber || "1",
+              City: input.business.registeredAddress.city || bizAddressObj.City,
+              State: input.business.registeredAddress.state || bizAddressObj.State,
+              PinCode: input.business.registeredAddress.postalCode || bizAddressObj.PinCode,
+              Country: toIso2Country(input.business.registeredAddress.country || bizCountry),
+          }
+        : bizAddressObj;
+
+    const mailAddressObj = input.business.mailingAddress?.street
+        ? {
+              Street: input.business.mailingAddress.street,
+              BuildingNumber: input.business.mailingAddress.buildingNumber || "1",
+              City: input.business.mailingAddress.city || bizAddressObj.City,
+              State: input.business.mailingAddress.state || bizAddressObj.State,
+              PinCode: input.business.mailingAddress.postalCode || bizAddressObj.PinCode,
+              Country: toIso2Country(input.business.mailingAddress.country || bizCountry),
+          }
+        : bizAddressObj;
 
     const cleanUsername = (input.primaryIndividual.username || "")
         .trim()
         .replace(/[^a-zA-Z0-9._-]/g, "")
         || `${input.primaryIndividual.firstName}${input.primaryIndividual.lastName}`.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 14) + "01";
+
+    const relatedEntities = (input.business.relatedEntities || []).map((ent) => ({
+        Relationship: ent.relationship || "Subsidiary",
+        Name: ent.name,
+        CountryOfIncorporation: toIso2Country(ent.countryOfIncorporation),
+        ...(ent.website ? { Website: ent.website } : {}),
+        NatureOfBusiness: ent.natureOfBusiness,
+        YearOfIncorporation: ent.yearOfIncorporation,
+    }));
 
     await gmaRequest("POST", "/v2/application/business/update", {
         Business: {
@@ -549,27 +637,32 @@ export async function updateBusinessPlusApplication(
             BusinessTaxId: input.business.taxIdentification || "12-3456789",
             Ein: taxDigits,
             BusinessFormationDate: toCompactDate(input.business.formationDate, "20200101"),
-            InOperation: true,
-            HasEntity: false,
+            InOperation: input.business.inOperation ?? true,
+            HasEntity: Boolean(input.business.hasEntity && relatedEntities.length > 0),
+            Entities: relatedEntities,
             BusinessIndustryType: input.business.industryType || "wholesale",
             PrimaryBusinessActivities: input.business.primaryBusinessActivities || "Cross-border trade and commercial operations.",
             CustomerDescription: input.business.customerDescription || "Commercial and wholesale trade partners.",
-            BusSourceOfFunds: ["revenue_from_business_operations"],
-            BusSourceOfWealth: ["employment_compensation"],
+            BusSourceOfFunds: input.business.sourceOfFunds?.length ? input.business.sourceOfFunds : ["revenue_from_business_operations"],
+            BusSourceOfWealth: input.business.sourceOfWealth?.length ? input.business.sourceOfWealth : ["employment_compensation"],
             BusPurposeOfAccount: input.business.purposeOfAccount || "operational",
-            IllegalImmoralDisclosure: ["none_of_the_above"],
-            DepositLocations: ["usa"],
-            PaymentLocations: ["usa"],
-            CountriesOfOperations: [regCountry],
+            IllegalImmoralDisclosure: input.business.illegalImmoralDisclosure?.length ? input.business.illegalImmoralDisclosure : ["none_of_the_above"],
+            DepositLocations: input.business.depositLocations?.length ? input.business.depositLocations : ["usa"],
+            PaymentLocations: input.business.paymentLocations?.length ? input.business.paymentLocations : ["usa"],
+            CountriesOfOperations: input.business.countriesOfOperations?.length
+                ? input.business.countriesOfOperations.map((c) => toIso2Country(c))
+                : [regCountry],
             AnnualRevenue: input.business.annualRevenue || "tier2",
             ExpectedDepositVolumeTier: input.business.expectedDepositVolumeTier || "low",
             ExpectedPaymentVolumeTier: input.business.expectedPaymentVolumeTier || "low",
-            IsFinancialInstitution: false,
-            CustomersInSanctionedCountries: false,
-            HasSanctionedCountryExposure: false,
-            Website: false,
+            IsFinancialInstitution: input.business.isFinancialInstitution ?? false,
+            CustomersInSanctionedCountries: input.business.customersInSanctionedCountries ?? false,
+            HasSanctionedCountryExposure: input.business.hasSanctionedCountryExposure ?? false,
+            Website: Boolean(input.business.hasWebsite && input.business.websiteUrl),
+            ...(input.business.hasWebsite && input.business.websiteUrl ? { Url: input.business.websiteUrl } : {}),
             MobileCountryCode: input.business.mobileCountryCode || 1,
             MobilePhone: bizPhone,
+            ...(landlineDigits ? { LandlinePhone: landlineDigits } : {}),
             SignerFirstName: input.primaryIndividual.firstName,
             SignerLastName: input.primaryIndividual.lastName,
             Tnc: true,
@@ -577,8 +670,8 @@ export async function updateBusinessPlusApplication(
             Signature: input.business.signature || `${input.primaryIndividual.firstName} ${input.primaryIndividual.lastName}`.trim(),
             Address: bizAddressObj,
             AddressList: [
-                { ...bizAddressObj, Type: "MAILING" },
-                { ...bizAddressObj, Type: "REGISTERED" },
+                { ...mailAddressObj, Type: "MAILING" },
+                { ...regAddressObj, Type: "REGISTERED" },
             ],
         },
         ...(primaryIndividualId
@@ -587,10 +680,11 @@ export async function updateBusinessPlusApplication(
                       Id: primaryIndividualId,
                       ...(primaryIndividual?.Version !== undefined ? { Version: primaryIndividual.Version } : {}),
                       FirstName: input.primaryIndividual.firstName,
+                      ...(input.primaryIndividual.middleName ? { MiddleName: input.primaryIndividual.middleName } : {}),
                       LastName: input.primaryIndividual.lastName,
                       Username: cleanUsername,
                       Gender: input.primaryIndividual.gender || "male",
-                      MotherMaidenName: "NA",
+                      MotherMaidenName: input.primaryIndividual.motherMaidenName || "NA",
                       Dob: toCompactDate(input.primaryIndividual.dateOfBirth, "19900101"),
                       Nationality: toIso2Country(input.primaryIndividual.nationality),
                       CountryOfBirth: toIso2Country(input.primaryIndividual.countryOfBirth),
@@ -602,24 +696,42 @@ export async function updateBusinessPlusApplication(
                       TaxId: input.primaryIndividual.taxId || "TIN12345678",
                       Ssn: (input.primaryIndividual.ssn || "123456789").replace(/\D/g, "").slice(0, 9) || "123456789",
                       IsPrimaryUser: true,
-                      IsShareHolder: true,
+                      IsShareHolder: input.primaryIndividual.isShareHolder ?? true,
                       PercentOwner: input.primaryIndividual.ownershipPercentage ?? 100,
-                      IsAuthorizedUser: true,
+                      IsAuthorizedUser: input.primaryIndividual.isAuthorizedUser ?? true,
                       Role: input.primaryIndividual.role || "ceo",
-                      AccessType: "StdViewer",
-                      IsAuthorizedContact: true,
-                      IsAgentWithAttorneyPower: false,
-                      IsDirector: true,
+                      AccessType: input.primaryIndividual.accessType || "PowerUser",
+                      IsAuthorizedContact: input.primaryIndividual.isAuthorizedContact ?? true,
+                      IsAgentWithAttorneyPower: input.primaryIndividual.isAgentWithAttorneyPower ?? false,
+                      IsDirector: input.primaryIndividual.isDirector ?? true,
                       IsIndependentDirector: false,
-                      IsControlPerson: true,
-                      HaveControlOverEntity: true,
-                      SourceOfWealthList: ["employment_compensation"],
+                      IsControlPerson: input.primaryIndividual.isControlPerson ?? true,
+                      HaveControlOverEntity: input.primaryIndividual.isControlPerson ?? true,
+                      SourceOfWealthList: input.primaryIndividual.sourceOfWealthList?.length
+                          ? input.primaryIndividual.sourceOfWealthList
+                          : ["employment_compensation"],
                       Address: indAddressObj,
                       MailingAddress: indAddressObj,
                   },
               }
             : {}),
     });
+
+    if (input.additionalPeople && input.additionalPeople.length > 0) {
+        for (const person of input.additionalPeople) {
+            if (!person.fullName?.trim()) continue;
+            await registerOfficer(applicationId, {
+                fullName: person.fullName.trim(),
+                role: person.role,
+                email: person.email,
+                nationality: person.nationality ? toIso2Country(person.nationality) : undefined,
+                dateOfBirth: person.dateOfBirth,
+                ownershipPercentage: person.ownershipPercentage,
+            }).catch((err: any) => {
+                console.warn(`⚠️ [FV Bank Onboarding] Additional person (${person.fullName}) notice: ${err.message}`);
+            });
+        }
+    }
 
     console.log(`✅ [FV Bank Onboarding] Customer updated Business Plus application ${applicationId}`);
     return { applicationId, updated: true };
