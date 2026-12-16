@@ -304,7 +304,7 @@ export async function submitFvBankApplicationForm(req: Request, res: Response, n
                 ...(formattedBizAddress ? { businessAddress: formattedBizAddress } : {}),
                 ...(business.countryOfRegistration ? { country: business.countryOfRegistration } : {}),
                 ...(business.businessRegistrationNumber ? { registrationNumber: business.businessRegistrationNumber } : {}),
-                ...(business.taxIdentification ? { taxId: business.taxIdentification } : {}),
+                ...(business.taxIdentification ? { taxIdentification: business.taxIdentification } : {}),
             },
         });
 
