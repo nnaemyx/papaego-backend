@@ -602,6 +602,12 @@ export async function deleteCustomer(req: Request, res: Response) {
             const trades = await tx.trade.findMany({ where: { customerId: id }, select: { id: true } });
             const tradeIds = trades.map((t: any) => t.id);
             if (tradeIds.length > 0) {
+                const commissions = await tx.commission.findMany({ where: { tradeId: { in: tradeIds } }, select: { id: true } });
+                const commissionIds = commissions.map((c: any) => c.id);
+                if (commissionIds.length > 0) {
+                    await tx.commissionLedger.deleteMany({ where: { commissionId: { in: commissionIds } } });
+                    await tx.commission.deleteMany({ where: { id: { in: commissionIds } } });
+                }
                 await tx.tradeMessage.deleteMany({ where: { tradeId: { in: tradeIds } } });
                 await tx.trade.deleteMany({ where: { customerId: id } });
             }
@@ -614,10 +620,39 @@ export async function deleteCustomer(req: Request, res: Response) {
                 await tx.tradeRequest.deleteMany({ where: { customerId: id } });
             }
 
-            // Delete customer and user
+            // Delete customer
             await tx.customer.delete({ where: { id } });
+
+            // Cleanup any Organizations owned by this user + user record
             if (customer.userId) {
-                await tx.notification.deleteMany({ where: { userId: customer.userId } });
+                const ownedOrgs = await tx.organization.findMany({
+                    where: { ownerId: customer.userId },
+                    select: { id: true },
+                });
+                for (const org of ownedOrgs) {
+                    const orgId = org.id;
+                    await Promise.all([
+                        tx.bankAccountWebhook.deleteMany({ where: { organizationId: orgId } }),
+                        tx.bankAccountSyncLog.deleteMany({ where: { organizationId: orgId } }),
+                        tx.bankAccountEvent.deleteMany({ where: { organizationId: orgId } }),
+                        tx.bankingProfile.deleteMany({ where: { organizationId: orgId } }),
+                        tx.complianceWebhook.deleteMany({ where: { organizationId: orgId } }),
+                        tx.verificationStatusHistory.deleteMany({ where: { organizationId: orgId } }),
+                        tx.verificationDocument.deleteMany({ where: { organizationId: orgId } }),
+                        tx.kybRequest.deleteMany({ where: { organizationId: orgId } }),
+                        tx.kycRequest.deleteMany({ where: { organizationId: orgId } }),
+                        tx.qualificationAssessment.deleteMany({ where: { organizationId: orgId } }),
+                        tx.organizationMember.deleteMany({ where: { organizationId: orgId } }),
+                    ]);
+                    await tx.bankAccount.deleteMany({ where: { organizationId: orgId } });
+                    await tx.organization.delete({ where: { id: orgId } });
+                }
+
+                await Promise.all([
+                    tx.organizationMember.deleteMany({ where: { userId: customer.userId } }),
+                    tx.kycRequest.deleteMany({ where: { userId: customer.userId } }),
+                    tx.notification.deleteMany({ where: { userId: customer.userId } }),
+                ]);
                 await tx.user.delete({ where: { id: customer.userId } });
             }
         }, { maxWait: 20000, timeout: 30000 });
@@ -635,9 +670,9 @@ export async function deleteCustomer(req: Request, res: Response) {
         });
 
         return res.json({ success: true, message: `Customer ${customer.fullName} and associated records deleted successfully.` });
-    } catch (error) {
+    } catch (error: any) {
         console.error("Error deleting customer:", error);
-        res.status(500).json({ error: "Failed to delete customer" });
+        res.status(500).json({ error: error?.message || "Failed to delete customer" });
     }
 }
 

@@ -542,6 +542,27 @@ function toCompactDate(input?: string, fallback = "19900101"): string {
     return fallback;
 }
 
+function normalizeFvAccessType(input?: string): "StdViewer" | "StdBasic" | "StdApprover" | "NoGroup" {
+    const val = (input || "").trim();
+    switch (val) {
+        case "StdViewer":
+        case "Viewer":
+            return "StdViewer";
+        case "StdBasic":
+        case "BasicUser":
+        case "Basic":
+            return "StdBasic";
+        case "StdApprover":
+        case "Approver":
+            return "StdApprover";
+        case "NoGroup":
+        case "PowerUser":
+        case "Power User":
+        default:
+            return "NoGroup";
+    }
+}
+
 /**
  * Update an existing Business Plus application with customer-entered
  * Business + PrimaryIndividual details (called from customer dashboard form).
@@ -700,7 +721,7 @@ export async function updateBusinessPlusApplication(
                       PercentOwner: input.primaryIndividual.ownershipPercentage ?? 100,
                       IsAuthorizedUser: input.primaryIndividual.isAuthorizedUser ?? true,
                       Role: input.primaryIndividual.role || "ceo",
-                      AccessType: input.primaryIndividual.accessType || "PowerUser",
+                      AccessType: normalizeFvAccessType(input.primaryIndividual.accessType),
                       IsAuthorizedContact: input.primaryIndividual.isAuthorizedContact ?? true,
                       IsAgentWithAttorneyPower: input.primaryIndividual.isAgentWithAttorneyPower ?? false,
                       IsDirector: input.primaryIndividual.isDirector ?? true,
