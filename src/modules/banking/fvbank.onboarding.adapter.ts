@@ -461,8 +461,7 @@ export async function submitBusinessPlusApplication(
                               Email: payload.primaryContact.email,
                               MobileCountryCode: 1,
                               MobilePhone: indPhone,
-                              TaxId: "TIN12345678",
-                              Ssn: "123456789",
+                              ...(countryCode === "US" ? { TaxId: "TIN12345678", Ssn: "123456789" } : {}),
                               CountryOfIssuance: countryCode,
                               IsPrimaryUser: true,
                               IsShareHolder: true,
@@ -714,8 +713,14 @@ export async function updateBusinessPlusApplication(
                       MobilePhone: indPhone,
                       ...(input.primaryIndividual.passportNumber ? { PassportNumber: input.primaryIndividual.passportNumber } : {}),
                       CountryOfIssuance: toIso2Country(input.primaryIndividual.countryOfIssuance || input.primaryIndividual.nationality),
-                      TaxId: input.primaryIndividual.taxId || "TIN12345678",
-                      Ssn: (input.primaryIndividual.ssn || "123456789").replace(/\D/g, "").slice(0, 9) || "123456789",
+                      ...(input.primaryIndividual.taxId?.trim() ? { TaxId: input.primaryIndividual.taxId.trim() } : {}),
+                      ...((() => {
+                          const indNat = toIso2Country(input.primaryIndividual.nationality);
+                          const cleanSsn = (input.primaryIndividual.ssn || "").replace(/\D/g, "").slice(0, 9);
+                          if (cleanSsn.length === 9) return { Ssn: cleanSsn };
+                          if (indNat === "US") return { Ssn: "123456789" };
+                          return {};
+                      })()),
                       IsPrimaryUser: true,
                       IsShareHolder: input.primaryIndividual.isShareHolder ?? true,
                       PercentOwner: input.primaryIndividual.ownershipPercentage ?? 100,
