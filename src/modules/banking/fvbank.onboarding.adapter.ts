@@ -132,7 +132,9 @@ export interface FvBusinessApplicationUpdatePayload {
         purposeOfAccount?: string;
         annualRevenue?: string;
         expectedDepositVolumeTier?: string;
+        expectedDepositVolumeTierOther?: string;
         expectedPaymentVolumeTier?: string;
+        expectedPaymentVolumeTierOther?: string;
         buildingNumber?: string;
         street?: string;
         city?: string;
@@ -583,22 +585,28 @@ export async function updateBusinessPlusApplication(
 
     const bizCountry = toIso2Country(input.business.country || input.business.countryOfRegistration);
     const regCountry = toIso2Country(input.business.countryOfRegistration);
+    const clip40 = (val: string | undefined, fallback: string) => (val || fallback).trim().slice(0, 40);
+    const ensureMin2Max40 = (val: string | undefined, fallback: string) => {
+        const cleaned = (val || fallback).trim().slice(0, 40);
+        return cleaned.length >= 2 ? cleaned : fallback;
+    };
+
     const bizAddressObj = {
-        Street: input.business.street || "123 Main Street",
-        BuildingNumber: input.business.buildingNumber || "1",
-        City: input.business.city || "Lagos",
-        State: input.business.state || input.business.registrationState || "LA",
-        PinCode: input.business.postalCode || "100001",
+        Street: clip40(input.business.street, "123 Main Street"),
+        BuildingNumber: clip40(input.business.buildingNumber, "1"),
+        City: ensureMin2Max40(input.business.city, "Lagos"),
+        State: ensureMin2Max40(input.business.state || input.business.registrationState, "LA"),
+        PinCode: (input.business.postalCode || "100001").trim().slice(0, 40),
         Country: bizCountry,
     };
 
     const indCountry = toIso2Country(input.primaryIndividual.country || input.primaryIndividual.nationality);
     const indAddressObj = {
-        Street: input.primaryIndividual.street || bizAddressObj.Street,
-        BuildingNumber: input.primaryIndividual.buildingNumber || bizAddressObj.BuildingNumber,
-        City: input.primaryIndividual.city || bizAddressObj.City,
-        State: input.primaryIndividual.state || bizAddressObj.State,
-        PinCode: input.primaryIndividual.postalCode || bizAddressObj.PinCode,
+        Street: clip40(input.primaryIndividual.street, bizAddressObj.Street),
+        BuildingNumber: clip40(input.primaryIndividual.buildingNumber, bizAddressObj.BuildingNumber),
+        City: ensureMin2Max40(input.primaryIndividual.city, bizAddressObj.City),
+        State: ensureMin2Max40(input.primaryIndividual.state, bizAddressObj.State),
+        PinCode: (input.primaryIndividual.postalCode || bizAddressObj.PinCode).trim().slice(0, 40),
         Country: indCountry,
     };
 
@@ -609,22 +617,22 @@ export async function updateBusinessPlusApplication(
 
     const regAddressObj = input.business.registeredAddress?.street
         ? {
-              Street: input.business.registeredAddress.street,
-              BuildingNumber: input.business.registeredAddress.buildingNumber || "1",
-              City: input.business.registeredAddress.city || bizAddressObj.City,
-              State: input.business.registeredAddress.state || bizAddressObj.State,
-              PinCode: input.business.registeredAddress.postalCode || bizAddressObj.PinCode,
+              Street: clip40(input.business.registeredAddress.street, bizAddressObj.Street),
+              BuildingNumber: clip40(input.business.registeredAddress.buildingNumber, "1"),
+              City: ensureMin2Max40(input.business.registeredAddress.city, bizAddressObj.City),
+              State: ensureMin2Max40(input.business.registeredAddress.state, bizAddressObj.State),
+              PinCode: (input.business.registeredAddress.postalCode || bizAddressObj.PinCode).trim().slice(0, 40),
               Country: toIso2Country(input.business.registeredAddress.country || bizCountry),
           }
         : bizAddressObj;
 
     const mailAddressObj = input.business.mailingAddress?.street
         ? {
-              Street: input.business.mailingAddress.street,
-              BuildingNumber: input.business.mailingAddress.buildingNumber || "1",
-              City: input.business.mailingAddress.city || bizAddressObj.City,
-              State: input.business.mailingAddress.state || bizAddressObj.State,
-              PinCode: input.business.mailingAddress.postalCode || bizAddressObj.PinCode,
+              Street: clip40(input.business.mailingAddress.street, bizAddressObj.Street),
+              BuildingNumber: clip40(input.business.mailingAddress.buildingNumber, "1"),
+              City: ensureMin2Max40(input.business.mailingAddress.city, bizAddressObj.City),
+              State: ensureMin2Max40(input.business.mailingAddress.state, bizAddressObj.State),
+              PinCode: (input.business.mailingAddress.postalCode || bizAddressObj.PinCode).trim().slice(0, 40),
               Country: toIso2Country(input.business.mailingAddress.country || bizCountry),
           }
         : bizAddressObj;
@@ -634,14 +642,18 @@ export async function updateBusinessPlusApplication(
         .replace(/[^a-zA-Z0-9._-]/g, "")
         || `${input.primaryIndividual.firstName}${input.primaryIndividual.lastName}`.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 14) + "01";
 
-    const relatedEntities = (input.business.relatedEntities || []).map((ent) => ({
-        Relationship: ent.relationship || "Subsidiary",
-        Name: ent.name,
-        CountryOfIncorporation: toIso2Country(ent.countryOfIncorporation),
-        ...(ent.website ? { Website: ent.website } : {}),
-        NatureOfBusiness: ent.natureOfBusiness,
-        YearOfIncorporation: ent.yearOfIncorporation,
-    }));
+    const relatedEntities = (input.business.relatedEntities || []).map((ent) => {
+        const rel = (ent.relationship || "subsidiary").toLowerCase();
+        return {
+            Relations: rel,
+            Name: ent.name,
+            IncorpCountry: toIso2Country(ent.countryOfIncorporation),
+            ...(ent.website ? { Website: ent.website } : {}),
+            BusinessNature: ent.natureOfBusiness,
+            YearOfIncorporation: Number(ent.yearOfIncorporation) || 2020,
+            ...(rel === "shareholder" ? { PercentOwner: 100, SourceOfWealthList: ["employment_compensation"] } : {}),
+        };
+    });
 
     await gmaRequest("POST", "/v2/application/business/update", {
         Business: {
@@ -653,9 +665,10 @@ export async function updateBusinessPlusApplication(
             DoingBusinessAs: input.business.doingBusinessAs || input.business.businessName,
             BusinessRegistrationCountry: regCountry,
             BusinessRegistrationState: input.business.registrationState || bizAddressObj.State,
-            BusinessRegistrationNumber: input.business.businessRegistrationNumber || `REG-${applicationId.slice(-6)}`,
-            BusinessTaxId: input.business.taxIdentification || "12-3456789",
-            Ein: taxDigits,
+            BusinessRegistrationNumber: (input.business.businessRegistrationNumber || `REG-${applicationId.slice(-6)}`).trim().slice(0, 50),
+            ...(regCountry === "US"
+                ? { Ein: taxDigits.length >= 5 ? taxDigits : "123456789" }
+                : { BusinessTaxId: (input.business.taxIdentification || "12-3456789").trim().slice(0, 20) }),
             BusinessFormationDate: toCompactDate(input.business.formationDate, "20200101"),
             InOperation: input.business.inOperation ?? true,
             HasEntity: Boolean(input.business.hasEntity && relatedEntities.length > 0),
@@ -674,7 +687,13 @@ export async function updateBusinessPlusApplication(
                 : [regCountry],
             AnnualRevenue: input.business.annualRevenue || "tier2",
             ExpectedDepositVolumeTier: input.business.expectedDepositVolumeTier || "low",
+            ...(input.business.expectedDepositVolumeTier === "other" && input.business.expectedDepositVolumeTierOther?.trim()
+                ? { ExpectedDepositVolumeTierOther: input.business.expectedDepositVolumeTierOther.trim() }
+                : {}),
             ExpectedPaymentVolumeTier: input.business.expectedPaymentVolumeTier || "low",
+            ...(input.business.expectedPaymentVolumeTier === "other" && input.business.expectedPaymentVolumeTierOther?.trim()
+                ? { ExpectedPaymentVolumeTierOther: input.business.expectedPaymentVolumeTierOther.trim() }
+                : {}),
             IsFinancialInstitution: input.business.isFinancialInstitution ?? false,
             CustomersInSanctionedCountries: input.business.customersInSanctionedCountries ?? false,
             HasSanctionedCountryExposure: input.business.hasSanctionedCountryExposure ?? false,
@@ -711,9 +730,15 @@ export async function updateBusinessPlusApplication(
                       Email: input.primaryIndividual.email,
                       MobileCountryCode: input.primaryIndividual.mobileCountryCode || 1,
                       MobilePhone: indPhone,
-                      ...(input.primaryIndividual.passportNumber ? { PassportNumber: input.primaryIndividual.passportNumber } : {}),
+                      ...(input.primaryIndividual.passportNumber?.trim()
+                          ? { PassportNumber: input.primaryIndividual.passportNumber.replace(/[^a-zA-Z0-9]/g, "").toUpperCase() }
+                          : {}),
                       CountryOfIssuance: toIso2Country(input.primaryIndividual.countryOfIssuance || input.primaryIndividual.nationality),
-                      ...(input.primaryIndividual.taxId?.trim() ? { TaxId: input.primaryIndividual.taxId.trim() } : {}),
+                      ...(input.primaryIndividual.taxId?.trim()
+                          ? { TaxId: input.primaryIndividual.taxId.trim().slice(0, 20) }
+                          : (input.primaryIndividual.passportNumber?.trim()
+                              ? { TaxId: input.primaryIndividual.passportNumber.replace(/[^a-zA-Z0-9]/g, "").slice(0, 20) }
+                              : {})),
                       ...((() => {
                           const indNat = toIso2Country(input.primaryIndividual.nationality);
                           const cleanSsn = (input.primaryIndividual.ssn || "").replace(/\D/g, "").slice(0, 9);
