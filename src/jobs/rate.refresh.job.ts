@@ -42,12 +42,12 @@ async function refreshAllRates(): Promise<void> {
         const pair = `${base}/${quote}`;
 
         try {
-            // 1. Fetch from OneLiquidity (primary)
+            // 1. Fetch from Monierate (primary market rate)
             const olRate = await getOneLiquidityRate(base, quote);
 
             // 2. Ingest into ExchangeRateProvider DB
             await ingestProviderRate({
-                providerName:  olRate.isStub ? "OneLiquidity-STUB" : "OneLiquidity",
+                providerName:  "Monierate",
                 baseCurrency:  base,
                 quoteCurrency: quote,
                 providerRate:  olRate.mid,
@@ -63,7 +63,7 @@ async function refreshAllRates(): Promise<void> {
                     // 4. Sanity check
                     const sanity = compareRates(
                         pair,
-                        "OneLiquidity",
+                        "Monierate",
                         olRate.mid,
                         "OKX",
                         okxRate.mid

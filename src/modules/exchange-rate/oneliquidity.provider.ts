@@ -12,13 +12,11 @@
  * ─────────────────────────────────────────────────────────────────────────────
  */
 
+import { getMonierateRate } from "./monierate.provider";
+
 const OL_BASE_URL = (process.env.ONELIQUIDITY_BASE_URL || "https://api.oneliquidity.technology").replace(/\/$/, "");
 const OL_API_KEY  = process.env.ONELIQUIDITY_API_KEY || "";
 const STUB_MODE   = !OL_API_KEY;
-
-if (STUB_MODE) {
-    console.warn("[OneLiquidity] ONELIQUIDITY_API_KEY not set — running in STUB mode. Rates are simulated.");
-}
 
 // ─── Types ─────────────────────────────────────────────────────────────────────
 
@@ -259,15 +257,7 @@ export async function getOneLiquidityRate(
     baseCurrency: string,
     quoteCurrency: string
 ): Promise<OneLiquidityRate> {
-    if (STUB_MODE) {
-        console.debug(`[OneLiquidity] STUB: returning simulated rate for ${baseCurrency}/${quoteCurrency}`);
-        return buildStubRate(baseCurrency, quoteCurrency);
-    }
-
-    console.debug(`[OneLiquidity] Fetching live rate for ${baseCurrency}/${quoteCurrency}`);
-    const rate = await fetchLiveRate(baseCurrency, quoteCurrency);
-    console.debug(`[OneLiquidity] Rate fetched: ${baseCurrency}/${quoteCurrency} = ${rate.mid} (bid=${rate.bid}, ask=${rate.ask})`);
-    return rate;
+    return getMonierateRate(baseCurrency, quoteCurrency);
 }
 
 /**

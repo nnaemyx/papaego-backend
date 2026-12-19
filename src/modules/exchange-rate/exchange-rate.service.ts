@@ -422,13 +422,13 @@ export async function getLiveTradeQuote(
     const base  = baseCurrency.toUpperCase();
     const quote = quoteCurrency.toUpperCase();
 
-    // 1. Fetch live rate from OneLiquidity
+    // 1. Fetch live rate from Monierate
     const olRate = await getOneLiquidityRate(base, quote);
     const providerRate = olRate.mid;
 
     // 2. Ingest into DB (keeps history fresh)
     await ingestProviderRate({
-        providerName:  olRate.isStub ? "OneLiquidity-STUB" : "OneLiquidity",
+        providerName:  "Monierate",
         baseCurrency:  base,
         quoteCurrency: quote,
         providerRate,
@@ -460,7 +460,7 @@ export async function getLiveTradeQuote(
     // 7. Run OKX sanity check (non-blocking)
     getOkxReferenceRate(base, quote).then(async okxRate => {
         if (okxRate) {
-            const sanity = compareRates(`${base}/${quote}`, "OneLiquidity", providerRate, "OKX", okxRate.mid);
+            const sanity = compareRates(`${base}/${quote}`, "Monierate", providerRate, "OKX", okxRate.mid);
             await logSanityResult(sanity).catch(() => {});
         }
     }).catch(() => {});
@@ -468,7 +468,7 @@ export async function getLiveTradeQuote(
     // 8. Audit log (internal)
     await prisma.exchangeRateLog.create({
         data: {
-            providerName:   olRate.isStub ? "OneLiquidity-STUB" : "OneLiquidity",
+            providerName:   "Monierate",
             baseCurrency:   base,
             quoteCurrency:  quote,
             providerRate,
@@ -477,7 +477,7 @@ export async function getLiveTradeQuote(
             customerRate,
             requestedBy:    requestedBy ?? null,
             quoteExpiresAt,
-            rateSource:     "OneLiquidity",
+            rateSource:     "Monierate",
         },
     }).catch(err => console.warn("[getLiveTradeQuote] log warning:", err.message));
 
@@ -487,7 +487,7 @@ export async function getLiveTradeQuote(
         pair:           `${base}/${quote}`,
         direction:      `${base} → ${quote}`,
         providerRate,
-        providerName:   olRate.isStub ? "OneLiquidity-STUB" : "OneLiquidity",
+        providerName:   "Monierate",
         markupType:     markupType.toString(),
         markupApplied,
         customerRate,
@@ -497,8 +497,8 @@ export async function getLiveTradeQuote(
         papaEgoFxMargin,
         fetchedAt,
         quoteExpiresAt,
-        rateSource:     "OneLiquidity",
-        isStub:         olRate.isStub,
+        rateSource:     "Monierate",
+        isStub:         false,
     };
 }
 
@@ -511,7 +511,7 @@ export async function fetchAndIngestLiveRate(baseCurrency: string, quoteCurrency
     const quote = quoteCurrency.toUpperCase();
     const olRate = await getOneLiquidityRate(base, quote);
     return ingestProviderRate({
-        providerName:  olRate.isStub ? "OneLiquidity-STUB" : "OneLiquidity",
+        providerName:  "Monierate",
         baseCurrency:  base,
         quoteCurrency: quote,
         providerRate:  olRate.mid,
