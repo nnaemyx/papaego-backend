@@ -85,9 +85,14 @@ export async function getMonierateRate(
     const base = baseCurrency.toUpperCase();
     const quote = quoteCurrency.toUpperCase();
 
+    // Monierate indexes Chinese Yuan as "CNY" even when displayed as "RMB"
+    const mapMonierateCode = (c: string) => (c === "RMB" ? "CNY" : c);
+    const moniBase = mapMonierateCode(base);
+    const moniQuote = mapMonierateCode(quote);
+
     const table = await fetchLatestMonierateTable();
-    const basePerUsd = base === "USD" ? 1 : Number(table.rates[base]);
-    const quotePerUsd = quote === "USD" ? 1 : Number(table.rates[quote]);
+    const basePerUsd = moniBase === "USD" ? 1 : Number(table.rates[moniBase]);
+    const quotePerUsd = moniQuote === "USD" ? 1 : Number(table.rates[moniQuote]);
 
     if (!basePerUsd || !Number.isFinite(basePerUsd) || basePerUsd <= 0) {
         throw new Error(`Monierate missing rate for base currency: ${base}`);
