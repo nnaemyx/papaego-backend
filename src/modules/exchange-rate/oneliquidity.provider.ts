@@ -266,6 +266,8 @@ export async function getOneLiquidityRate(
  */
 export const SUPPORTED_PAIRS: Array<{ base: string; quote: string }> = [
     { base: "NGN", quote: "USD" },
+    { base: "NGN", quote: "USDT" },
+    { base: "NGN", quote: "USDC" },
     { base: "NGN", quote: "CNY" },
     { base: "NGN", quote: "GBP" },
     { base: "NGN", quote: "EUR" },
