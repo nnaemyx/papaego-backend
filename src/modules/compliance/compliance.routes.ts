@@ -10,7 +10,7 @@ import { submitKyc, getKycStatus } from "./kyc.controller";
 import { submitKyb, getKybStatus } from "./kyb.controller";
 import { uploadDocument, getFvBankComplianceStatus, uploadFvBankComplianceDocument, submitFvBankApplicationForm } from "./document.controller";
 import { getStatus, getHistory } from "./status.controller";
-import { handleFvBankWebhook } from "./webhook.controller";
+import { handleFvBankWebhook, handleFvBankSandboxWebhook } from "./webhook.controller";
 import { kycSubmitSchema, kybSubmitSchema, documentUploadSchema } from "./compliance.schema";
 
 const router = Router();
@@ -19,6 +19,7 @@ const router = Router();
 // PUBLIC: FV Bank webhook (no auth — HMAC verified inside)
 // ─────────────────────────────────────────────────────
 router.post("/webhook", handleFvBankWebhook);
+router.post("/webhook/sandbox", handleFvBankSandboxWebhook);
 
 // ─────────────────────────────────────────────────────
 // AUTHENTICATED: KYC routes

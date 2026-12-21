@@ -398,3 +398,46 @@ async function createStatusNotification(
         }
     });
 }
+
+// ─────────────────────────────────────────────────────
+// Inbound SANDBOX webhook from FV Bank (isolated from Production)
+// POST /api/compliance/webhook/sandbox
+// ─────────────────────────────────────────────────────
+export async function handleFvBankSandboxWebhook(req: Request, res: Response, next: NextFunction) {
+    try {
+        const gmaUrl = (process.env.FV_BANK_GMA_URL || process.env.FV_BANK_API_URL || "https://sandbox.gma-api.fvbank.us").toLowerCase();
+        const isSandboxMode = gmaUrl.includes("sandbox");
+
+        await prisma.auditLog.create({
+            data: {
+                actorId: "SYSTEM",
+                role: "ADMIN",
+                action: "FVBANK_SANDBOX_WEBHOOK_RECEIVED",
+                entity: "WebhookDelivery",
+                entityId: String(req.body?.eventId || req.body?.Id || "fv_sandbox"),
+                ip: req.ip || "fvbank-sandbox",
+                metadata: {
+                    environment: "sandbox",
+                    isolatedFromProduction: !isSandboxMode,
+                    event: req.body?.event || req.body?.Event || req.body?.eventType || "unknown",
+                    payload: req.body || {},
+                },
+            },
+        }).catch(() => {});
+
+        // When this server is pointing at Production, acknowledge and isolate sandbox events
+        // so sandbox test traffic never mutates Production customer records.
+        if (!isSandboxMode) {
+            return res.status(200).json({
+                received: true,
+                environment: "sandbox",
+                isolated: true,
+            });
+        }
+
+        // While running in Sandbox mode, process via the main handler for E2E testing
+        return handleFvBankWebhook(req, res, next);
+    } catch (error) {
+        next(error);
+    }
+}
