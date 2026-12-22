@@ -739,6 +739,60 @@ export class FvBankGmaClient {
 
         return { success: true, simulated: true, path, method } as unknown as T;
     }
+
+    /**
+     * GET /transactions/{userId}/payment-purposes
+     * Fetches FV Bank's official Payment Purpose options for ACH/Wire/Cross-border transactions.
+     */
+    public async getPaymentPurposes(userId?: string): Promise<Array<{ label: string; value: string }>> {
+        const fallbackPurposes = [
+            { label: "Asset Purchase", value: "Asset_Purchase" },
+            { label: "Contract Payment", value: "Contract_Payment" },
+            { label: "Dividends", value: "dividends" },
+            { label: "Education Payment", value: "Education_Payment" },
+            { label: "Gift/Donation", value: "gift_donation" },
+            { label: "Investment Purchase", value: "Investment_Purchase" },
+            { label: "Invoice Payment", value: "Invoice_Payment" },
+            { label: "Loan Payments", value: "Loan_Payments" },
+            { label: "Materials Purchase", value: "Materials_Purchase" },
+            { label: "Mortgage Payments", value: "Mortgage_Payments" },
+            { label: "Payroll", value: "Payroll" },
+            { label: "Personal/Family Payment", value: "Personal_Family_Payment" },
+            { label: "Professional Service Payments", value: "Professional_Service_Payments" },
+            { label: "Reimbursements", value: "reimbursements" },
+            { label: "Remittance", value: "remittance" },
+            { label: "Rent/Utility Payments", value: "Rent_Utility_Payments" },
+            { label: "Savings", value: "Savings" },
+            { label: "Settlement (Trade)", value: "settlement_trade" },
+            { label: "Tax Payments", value: "Tax_Payments" },
+            { label: "Treasury Movement", value: "treasury_movement" },
+            { label: "Other (describe below)", value: "Other" },
+        ];
+
+        try {
+            let targetUserId = userId;
+            if (!targetUserId) {
+                const usersRes: any = await this.getUsers();
+                const users = usersRes?.ResponseData?.Data || (Array.isArray(usersRes) ? usersRes : []);
+                const activeUser = users.find((u: any) => (u.Status || u.status) === "ACTIVE") || users[0];
+                targetUserId = activeUser ? String(activeUser.Id || activeUser.id) : undefined;
+            }
+            if (!targetUserId) return fallbackPurposes;
+
+            const res = await this.liveRequest<any>("GET", `/transactions/${encodeURIComponent(targetUserId)}/payment-purposes`);
+            const fields = res?.ResponseData?.Fields;
+            if (Array.isArray(fields) && fields[0]?.PossibleValues?.length) {
+                return fields[0].PossibleValues.map((v: any) => ({
+                    label: String(v.label || v.Label || v.value),
+                    value: String(v.value || v.Value || v.label),
+                }));
+            }
+            return fallbackPurposes;
+        } catch (err: any) {
+            console.warn("⚠️  [FV Bank GMA] Could not fetch live payment purposes, using cached list:", err.message);
+            return fallbackPurposes;
+        }
+    }
 }
 
 // Singleton export

@@ -66,6 +66,8 @@ export async function createTradeRequest(req: Request, res: Response) {
             receiveCurrency,
             agentId,
             purpose,
+            description,
+            isCryptoAssociated,
             tradeType,
             receiptUrl,
             invoiceUrl,
@@ -77,6 +79,14 @@ export async function createTradeRequest(req: Request, res: Response) {
             sector,
             address,
         } = req.body;
+
+        const formattedPurpose = [
+            purpose ? String(purpose).trim() : null,
+            isCryptoAssociated !== undefined && isCryptoAssociated !== null && isCryptoAssociated !== ""
+                ? `Crypto Associated: ${isCryptoAssociated === true || String(isCryptoAssociated).toLowerCase() === "yes" ? "Yes" : "No"}`
+                : null,
+            description ? String(description).trim() : null,
+        ].filter(Boolean).join(" | ") || null;
 
         if (!amount) {
             return res.status(400).json({ error: "Amount is required" });
@@ -145,7 +155,7 @@ export async function createTradeRequest(req: Request, res: Response) {
                     amount: parseFloat(String(amount)),
                     sendCurrency,
                     receiveCurrency,
-                    purpose,
+                    purpose: formattedPurpose,
                     tradeType: tradeType || "BUY",
                     receiptUrl,
                     status: req.body.status === "DRAFT" ? "DRAFT" : "PENDING",

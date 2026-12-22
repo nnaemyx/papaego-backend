@@ -1,10 +1,3 @@
-/**
- * Banking API Routes
- * ─────────────────────────────────────────────────────────────────────────────
- * Route declarations for Papa Ego Managed Banking Layer.
- * ─────────────────────────────────────────────────────────────────────────────
- */
-
 import { Router } from "express";
 import { auth } from "../../middlewares/auth.middleware";
 import {

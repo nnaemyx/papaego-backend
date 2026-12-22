@@ -181,9 +181,6 @@ export async function getVerificationStatus(
     return fvRequest<FvStatusResponse>("GET", path);
 }
 
-// ─────────────────────────────────────────────────────
-// Webhook: Verify HMAC signature from FV Bank
-// ─────────────────────────────────────────────────────
 export function verifyWebhookSignature(rawBody: string, signature: string | undefined): boolean {
     const secret = process.env.FV_BANK_WEBHOOK_SECRET || process.env.FV_BANK_CLIENT_SECRET || "1c73b9ce-2ebd-4fd2-858f-95b58c914640";
     const isProd = process.env.NODE_ENV === "production";

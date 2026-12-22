@@ -1,11 +1,3 @@
-/**
- * Banking API Controller
- * ─────────────────────────────────────────────────────────────────────────────
- * HTTP request handlers for Banking Eligibility, Account Provisioning,
- * Profile Fetching, Status Polling, Synchronization, and Inbound Webhooks.
- * ─────────────────────────────────────────────────────────────────────────────
- */
-
 import { Request, Response, NextFunction } from "express";
 import prisma from "../../config/db";
 import { checkBankingEligibility } from "./banking.eligibility.service";
@@ -37,10 +29,6 @@ async function getOrgIdForUser(userId: string, requestedOrgId?: string): Promise
 
     return member.organizationId;
 }
-
-// ─────────────────────────────────────────────────────
-// GET /banking/eligibility
-// ─────────────────────────────────────────────────────
 export async function getEligibility(req: Request, res: Response, next: NextFunction) {
     try {
         const userId = (req as any).user.id;
@@ -53,9 +41,6 @@ export async function getEligibility(req: Request, res: Response, next: NextFunc
     }
 }
 
-// ─────────────────────────────────────────────────────
-// POST /banking/account
-// ─────────────────────────────────────────────────────
 export async function createAccount(req: Request, res: Response, next: NextFunction) {
     try {
         const userId = (req as any).user.id;
@@ -72,9 +57,6 @@ export async function createAccount(req: Request, res: Response, next: NextFunct
     }
 }
 
-// ─────────────────────────────────────────────────────
-// GET /banking/account
-// ─────────────────────────────────────────────────────
 export async function getAccount(req: Request, res: Response, next: NextFunction) {
     try {
         const userId = (req as any).user.id;
@@ -94,9 +76,6 @@ export async function getAccount(req: Request, res: Response, next: NextFunction
     }
 }
 
-// ─────────────────────────────────────────────────────
-// GET /banking/account/status
-// ─────────────────────────────────────────────────────
 export async function getAccountStatus(req: Request, res: Response, next: NextFunction) {
     try {
         const userId = (req as any).user.id;
@@ -130,9 +109,6 @@ export async function getAccountStatus(req: Request, res: Response, next: NextFu
     }
 }
 
-// ─────────────────────────────────────────────────────
-// POST /banking/sync
-// ─────────────────────────────────────────────────────
 export async function syncAccount(req: Request, res: Response, next: NextFunction) {
     try {
         const userId = (req as any).user.id;
@@ -155,10 +131,6 @@ export async function syncAccount(req: Request, res: Response, next: NextFunctio
         next(err);
     }
 }
-
-// ─────────────────────────────────────────────────────
-// POST /banking/webhook (Public HMAC endpoint)
-// ─────────────────────────────────────────────────────
 export async function handleBankingWebhook(req: Request, res: Response, next: NextFunction) {
     try {
         const rawBody = (req as any).rawBodyText || ((req as any).rawBody ? (req as any).rawBody.toString("utf8") : JSON.stringify(req.body));

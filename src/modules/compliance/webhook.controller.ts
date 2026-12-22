@@ -4,11 +4,6 @@ import { verifyWebhookSignature as verifyDuckCheckSignature } from "./duckcheck.
 import { verifyWebhookSignature as verifyFvBankSignature, FvApplicationResponse } from "./fvbank.adapter";
 import { recordStatusChange, mapFvBankStatus, validateStatusTransition } from "./status.service";
 import { processBankingWebhook } from "../banking/banking.webhook.service";
-
-// ─────────────────────────────────────────────────────
-// Inbound webhook from DuckCheck / Compliance Partner
-// POST /compliance/webhook
-// ─────────────────────────────────────────────────────
 export async function handleFvBankWebhook(req: Request, res: Response, next: NextFunction) {
     try {
         const rawBody = (req as any).rawBody as string;
@@ -399,10 +394,6 @@ async function createStatusNotification(
     });
 }
 
-// ─────────────────────────────────────────────────────
-// Inbound SANDBOX webhook from FV Bank (isolated from Production)
-// POST /api/compliance/webhook/sandbox
-// ─────────────────────────────────────────────────────
 export async function handleFvBankSandboxWebhook(req: Request, res: Response, next: NextFunction) {
     try {
         const gmaUrl = (process.env.FV_BANK_GMA_URL || process.env.FV_BANK_API_URL || "https://sandbox.gma-api.fvbank.us").toLowerCase();

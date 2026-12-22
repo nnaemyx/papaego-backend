@@ -11,17 +11,17 @@ export interface FxProvider {
     ): Promise<number>;
 }
 
-import { getMonierateRate } from "../exchange-rate/monierate.provider";
+import { getOneLiquidityRate } from "../exchange-rate/oneliquidity.provider";
 
 export class RealFxProvider implements FxProvider {
     async getRate(base: string, quote: string, country: string): Promise<number> {
         try {
-            const res = await getMonierateRate(base, quote);
+            const res = await getOneLiquidityRate(base, quote);
             return res.mid;
         } catch (error) {
             console.error("FX Provider Error:", error);
             throw new Error(
-                `FX rate unavailable for ${base}/${quote} from Monierate.`
+                `FX rate unavailable for ${base}/${quote}.`
             );
         }
     }

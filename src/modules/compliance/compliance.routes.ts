@@ -14,22 +14,12 @@ import { handleFvBankWebhook, handleFvBankSandboxWebhook } from "./webhook.contr
 import { kycSubmitSchema, kybSubmitSchema, documentUploadSchema } from "./compliance.schema";
 
 const router = Router();
-
-// ─────────────────────────────────────────────────────
-// PUBLIC: FV Bank webhook (no auth — HMAC verified inside)
-// ─────────────────────────────────────────────────────
 router.post("/webhook", handleFvBankWebhook);
 router.post("/webhook/sandbox", handleFvBankSandboxWebhook);
-
-// ─────────────────────────────────────────────────────
-// AUTHENTICATED: KYC routes
-// ─────────────────────────────────────────────────────
 router.post("/kyc", auth, validate(kycSubmitSchema), submitKyc);
 router.get("/kyc/status", auth, getKycStatus);
 
-// ─────────────────────────────────────────────────────
-// AUTHENTICATED: KYB routes
-// ─────────────────────────────────────────────────────
+
 router.post("/kyb", auth, validate(kybSubmitSchema), submitKyb);
 router.get("/kyb/status", auth, getKybStatus);
 

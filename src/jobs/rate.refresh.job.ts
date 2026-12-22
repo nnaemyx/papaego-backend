@@ -42,12 +42,15 @@ async function refreshAllRates(): Promise<void> {
         const pair = `${base}/${quote}`;
 
         try {
-            // 1. Fetch from Monierate (primary market rate)
+            const isStable = quote === "USDT" || quote === "USDC" || base === "USDT" || base === "USDC";
+            const providerLabel = isStable ? "Monierate" : "XE.com";
+
+            // 1. Fetch from Monierate (stablecoins) or XE.com (fiat currencies)
             const olRate = await getOneLiquidityRate(base, quote);
 
             // 2. Ingest into ExchangeRateProvider DB
             await ingestProviderRate({
-                providerName:  "Monierate",
+                providerName:  providerLabel,
                 baseCurrency:  base,
                 quoteCurrency: quote,
                 providerRate:  olRate.mid,
@@ -63,7 +66,7 @@ async function refreshAllRates(): Promise<void> {
                     // 4. Sanity check
                     const sanity = compareRates(
                         pair,
-                        "Monierate",
+                        providerLabel,
                         olRate.mid,
                         "OKX",
                         okxRate.mid

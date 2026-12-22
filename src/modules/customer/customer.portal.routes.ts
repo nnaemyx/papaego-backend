@@ -656,6 +656,21 @@ router.patch("/trades/:id/upload-receipt", uploadToCloudinary.single("receipt"),
 });
 
 /**
+ * GET /customer/portal/payment-purposes
+ * Fetches FV Bank's official Payment Purpose options for trade initiation.
+ */
+router.get("/payment-purposes", async (req: Request, res: Response) => {
+    try {
+        const { fvBankGmaClient } = require("../banking/fvbank.gma.client");
+        const purposes = await fvBankGmaClient.getPaymentPurposes();
+        res.json({ purposes });
+    } catch (error) {
+        console.error("Error fetching payment purposes:", error);
+        res.status(500).json({ error: "Failed to fetch payment purposes" });
+    }
+});
+
+/**
  * GET /customer/portal/fx-rates
  * Returns authoritative customer rates from the OneLiquidity live rate engine.
  * Never exposes raw provider rates or internal spread breakdowns.
