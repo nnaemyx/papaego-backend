@@ -74,9 +74,47 @@ async function fetchLatestMonierateTable(): Promise<CachedRatesPayload> {
     return cachedPayload;
 }
 
+const USD_STABLECOINS = new Set(["USDT", "USDC", "PYUSD", "DAI", "BUSD"]);
+let cachedLunoUsdtNgn: { fetchedAt: number; bid: number; ask: number; mid: number } | null = null;
+
+async function fetchLunoUsdtNgnFallback(): Promise<{ fetchedAt: number; bid: number; ask: number; mid: number }> {
+    if (cachedLunoUsdtNgn && Date.now() - cachedLunoUsdtNgn.fetchedAt < CACHE_TTL_MS) {
+        return cachedLunoUsdtNgn;
+    }
+
+    const res = await fetch("https://api.luno.com/api/1/ticker?pair=USDTNGN", {
+        method: "GET",
+        headers: { "Accept": "application/json" },
+        signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) {
+        throw new Error(`Luno API HTTP ${res.status}`);
+    }
+    const json: any = await res.json();
+    const bid = Number(json?.bid);
+    const ask = Number(json?.ask);
+    const last = Number(json?.last_trade);
+    const mid = Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0
+        ? parseFloat(((bid + ask) / 2).toFixed(4))
+        : last;
+
+    if (!mid || !Number.isFinite(mid) || mid <= 0) {
+        throw new Error(`Luno returned invalid USDTNGN ticker: ${JSON.stringify(json)}`);
+    }
+
+    cachedLunoUsdtNgn = {
+        fetchedAt: Date.now(),
+        bid: Number.isFinite(bid) && bid > 0 ? bid : mid,
+        ask: Number.isFinite(ask) && ask > 0 ? ask : mid,
+        mid,
+    };
+    return cachedLunoUsdtNgn;
+}
+
 /**
  * Compute pair rate (how many `baseCurrency` per 1 `quoteCurrency`, e.g. NGN/USD = ~1505).
  * Monierate returns `rates[CODE]` = how many `CODE` per 1 USD.
+ * Falls back to Luno USDT/NGN for NGN stablecoin pairs if Monierate is unavailable.
  */
 export async function getMonierateRate(
     baseCurrency: string,
@@ -90,33 +128,54 @@ export async function getMonierateRate(
     const moniBase = mapMonierateCode(base);
     const moniQuote = mapMonierateCode(quote);
 
-    const table = await fetchLatestMonierateTable();
-    const basePerUsd = moniBase === "USD" ? 1 : Number(table.rates[moniBase]);
-    const quotePerUsd = moniQuote === "USD" ? 1 : Number(table.rates[moniQuote]);
+    try {
+        const table = await fetchLatestMonierateTable();
+        const basePerUsd = moniBase === "USD" ? 1 : Number(table.rates[moniBase]);
+        const quotePerUsd = moniQuote === "USD" ? 1 : Number(table.rates[moniQuote]);
 
-    if (!basePerUsd || !Number.isFinite(basePerUsd) || basePerUsd <= 0) {
-        throw new Error(`Monierate missing rate for base currency: ${base}`);
+        if (!basePerUsd || !Number.isFinite(basePerUsd) || basePerUsd <= 0) {
+            throw new Error(`Monierate missing rate for base currency: ${base}`);
+        }
+        if (!quotePerUsd || !Number.isFinite(quotePerUsd) || quotePerUsd <= 0) {
+            throw new Error(`Monierate missing rate for quote currency: ${quote}`);
+        }
+
+        // e.g. NGN/USD = 1504.94 / 1 = 1504.94; NGN/CNY = 1504.94 / 6.7 = 224.62
+        const mid = parseFloat((basePerUsd / quotePerUsd).toFixed(4));
+        const fetchedAt = new Date(table.fetchedAt);
+        const validUntil = new Date(table.fetchedAt + CACHE_TTL_MS);
+
+        return {
+            baseCurrency: base,
+            quoteCurrency: quote,
+            bid: mid,
+            ask: mid,
+            mid,
+            rateType: `MONIERATE_${table.market.toUpperCase()}`,
+            direction: "BASE_PER_QUOTE",
+            fetchedAt,
+            validUntil,
+            isStub: false,
+            raw: { market: table.market, timestamp: table.timestamp, basePerUsd, quotePerUsd },
+        };
+    } catch (moniErr: any) {
+        if (base === "NGN" && USD_STABLECOINS.has(quote)) {
+            console.warn(`⚠️  [Monierate] Failed for ${base}/${quote} (${moniErr.message}) — falling back to Luno USDTNGN`);
+            const luno = await fetchLunoUsdtNgnFallback();
+            return {
+                baseCurrency: base,
+                quoteCurrency: quote,
+                bid: luno.bid,
+                ask: luno.ask,
+                mid: luno.mid,
+                rateType: "LUNO_USDTNGN_FALLBACK",
+                direction: "BASE_PER_QUOTE",
+                fetchedAt: new Date(luno.fetchedAt),
+                validUntil: new Date(luno.fetchedAt + CACHE_TTL_MS),
+                isStub: false,
+                raw: { source: "luno", ...luno },
+            };
+        }
+        throw moniErr;
     }
-    if (!quotePerUsd || !Number.isFinite(quotePerUsd) || quotePerUsd <= 0) {
-        throw new Error(`Monierate missing rate for quote currency: ${quote}`);
-    }
-
-    // e.g. NGN/USD = 1504.94 / 1 = 1504.94; NGN/CNY = 1504.94 / 6.7 = 224.62
-    const mid = parseFloat((basePerUsd / quotePerUsd).toFixed(4));
-    const fetchedAt = new Date(table.fetchedAt);
-    const validUntil = new Date(table.fetchedAt + CACHE_TTL_MS);
-
-    return {
-        baseCurrency: base,
-        quoteCurrency: quote,
-        bid: mid,
-        ask: mid,
-        mid,
-        rateType: `MONIERATE_${table.market.toUpperCase()}`,
-        direction: "BASE_PER_QUOTE",
-        fetchedAt,
-        validUntil,
-        isStub: false,
-        raw: { market: table.market, timestamp: table.timestamp, basePerUsd, quotePerUsd },
-    };
 }
