@@ -13,7 +13,6 @@
  */
 
 import { getMonierateRate } from "./monierate.provider";
-import { getXeRate } from "./xe.provider";
 
 const OL_BASE_URL = (process.env.ONELIQUIDITY_BASE_URL || "https://api.oneliquidity.technology").replace(/\/$/, "");
 const OL_API_KEY  = process.env.ONELIQUIDITY_API_KEY || "";
@@ -254,18 +253,11 @@ async function fetchLiveRate(baseCurrency: string, quoteCurrency: string): Promi
  * @returns OneLiquidityRate with bid, ask, mid, rateType, fetchedAt, validUntil
  * @throws OneLiquidityProviderError on any failure
  */
-const STABLECOINS = new Set(["USDT", "USDC", "PYUSD", "DAI", "BUSD", "EURC"]);
-
 export async function getOneLiquidityRate(
     baseCurrency: string,
     quoteCurrency: string
 ): Promise<OneLiquidityRate> {
-    const base = baseCurrency.toUpperCase();
-    const quote = quoteCurrency.toUpperCase();
-    if (STABLECOINS.has(base) || STABLECOINS.has(quote)) {
-        return getMonierateRate(base, quote);
-    }
-    return getXeRate(base, quote);
+    return getMonierateRate(baseCurrency, quoteCurrency);
 }
 
 /**

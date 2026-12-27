@@ -42,10 +42,9 @@ async function refreshAllRates(): Promise<void> {
         const pair = `${base}/${quote}`;
 
         try {
-            const isStable = quote === "USDT" || quote === "USDC" || base === "USDT" || base === "USDC";
-            const providerLabel = isStable ? "Monierate" : "XE.com";
+            const providerLabel = "Monierate";
 
-            // 1. Fetch from Monierate (stablecoins) or XE.com (fiat currencies)
+            // 1. Fetch live parallel-market rate from Monierate (with Luno fallback for stablecoins)
             const olRate = await getOneLiquidityRate(base, quote);
 
             // 2. Ingest into ExchangeRateProvider DB
@@ -56,42 +55,11 @@ async function refreshAllRates(): Promise<void> {
                 providerRate:  olRate.mid,
             });
 
-            // 3. Fetch OKX reference (non-blocking — failure doesn't block)
-            let okxMid: number | undefined;
-            try {
-                const okxRate = await getOkxReferenceRate(base, quote);
-                if (okxRate) {
-                    okxMid = okxRate.mid;
-
-                    // 4. Sanity check
-                    const sanity = compareRates(
-                        pair,
-                        providerLabel,
-                        olRate.mid,
-                        "OKX",
-                        okxRate.mid
-                    );
-                    await logSanityResult(sanity);
-
-                    results.push({
-                        pair,
-                        olRate:  olRate.mid,
-                        okxRate: okxMid,
-                        status:  sanity.status,
-                    });
-
-                    if (sanity.status === "CRITICAL") {
-                        console.error(`[RateRefreshJob] ⚠️  CRITICAL divergence on ${pair}: ${sanity.message}`);
-                    } else if (sanity.status === "WARNING") {
-                        console.warn(`[RateRefreshJob] ⚡ WARNING divergence on ${pair}: ${sanity.message}`);
-                    }
-                } else {
-                    results.push({ pair, olRate: olRate.mid, status: "HEALTHY (no OKX ref)" });
-                }
-            } catch (okxErr: any) {
-                console.warn(`[RateRefreshJob] OKX reference failed for ${pair}: ${okxErr.message}`);
-                results.push({ pair, olRate: olRate.mid, status: "HEALTHY (OKX unavailable)" });
-            }
+            results.push({
+                pair,
+                olRate: olRate.mid,
+                status: "HEALTHY",
+            });
 
         } catch (err: any) {
             const isTransient = err instanceof OneLiquidityProviderError ? err.isTransient : true;

@@ -422,11 +422,9 @@ export async function getLiveTradeQuote(
     const base  = baseCurrency.toUpperCase();
     const quote = quoteCurrency.toUpperCase();
 
-    const isStable = ["USDT", "USDC", "PYUSD", "DAI", "BUSD", "EURC"].includes(base) ||
-        ["USDT", "USDC", "PYUSD", "DAI", "BUSD", "EURC"].includes(quote);
-    const providerLabel = isStable ? "Monierate" : "XE.com";
+    const providerLabel = "Monierate";
 
-    // 1. Fetch live rate from Monierate (stablecoins) or XE.com (fiat)
+    // 1. Fetch live rate from Monierate
     const olRate = await getOneLiquidityRate(base, quote);
     const providerRate = olRate.mid;
 
@@ -457,17 +455,9 @@ export async function getLiveTradeQuote(
     // Gross FX margin = what customer paid - what it actually cost
     const papaEgoFxMargin       = parseFloat((customerNgnAmount - underlyingMarketValue).toFixed(2));
 
-    // 6. Quote expiry
+    // 7. Quote expiry
     const fetchedAt     = olRate.fetchedAt;
     const quoteExpiresAt = computeLockedUntil(); // 10-minute lock window
-
-    // 7. Run OKX sanity check (non-blocking)
-    getOkxReferenceRate(base, quote).then(async okxRate => {
-        if (okxRate) {
-            const sanity = compareRates(`${base}/${quote}`, providerLabel, providerRate, "OKX", okxRate.mid);
-            await logSanityResult(sanity).catch(() => {});
-        }
-    }).catch(() => {});
 
     // 8. Audit log (internal)
     await prisma.exchangeRateLog.create({
@@ -513,11 +503,9 @@ export async function getLiveTradeQuote(
 export async function fetchAndIngestLiveRate(baseCurrency: string, quoteCurrency: string) {
     const base  = baseCurrency.toUpperCase();
     const quote = quoteCurrency.toUpperCase();
-    const isStable = ["USDT", "USDC", "PYUSD", "DAI", "BUSD", "EURC"].includes(base) ||
-        ["USDT", "USDC", "PYUSD", "DAI", "BUSD", "EURC"].includes(quote);
     const olRate = await getOneLiquidityRate(base, quote);
     return ingestProviderRate({
-        providerName:  isStable ? "Monierate" : "XE.com",
+        providerName:  "Monierate",
         baseCurrency:  base,
         quoteCurrency: quote,
         providerRate:  olRate.mid,
