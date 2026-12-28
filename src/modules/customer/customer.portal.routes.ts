@@ -1528,42 +1528,66 @@ router.post("/wallet/moneypings/pay-in", async (req: Request, res: Response) => 
         const meta: any = customer.metadata ?? {};
         let walletRef: string = meta.moneypingsWalletRef ?? "";
 
-        // If we don't have one yet, auto-create the wallet first
+        // If we don't have one stored yet, check existing MoneyPings wallets first, then auto-create
         if (!walletRef) {
             const dbUser = await prisma.user.findUnique({ where: { id: user.id } });
             const holderEmail = (dbUser?.email || user.email || customer.email || "").trim();
             const holderName = [dbUser?.firstName, dbUser?.lastName].filter(Boolean).join(" ") || customer.fullName || customer.name || "Papa Ego Customer";
 
-            const initRes = await fetch("https://moneypings.com/api/partner/wallets", {
-                method: "POST",
-                headers: { "X-API-Key": mpKey, "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    external_reference: customer.id,
-                    holder_name: holderName,
-                    holder_email: holderEmail,
-                    currency: "NGN"
-                })
-            });
-            const initData: any = await initRes.json().catch(() => ({}));
-            walletRef = initData.data?.wallet_reference ?? "";
-
-            if (walletRef) {
-                await prisma.customer.update({
-                    where: { id: customer.id },
-                    data: {
-                        metadata: {
-                            ...(typeof customer.metadata === "object" && customer.metadata !== null ? customer.metadata as object : {}),
-                            moneypingsWalletRef: walletRef
-                        }
-                    }
+            // 1. Check existing wallets on MoneyPings for this customer ID or email
+            try {
+                const listRes = await fetch("https://moneypings.com/api/partner/wallets", {
+                    headers: { "X-API-Key": mpKey },
                 });
-            } else {
-                console.error("[MoneyPings] Could not create wallet for customer:", initRes.status, initData);
-                return res.status(502).json({
-                    error: "Could not resolve MoneyPings wallet for this customer",
-                    details: initData?.message || initData?.error || `MoneyPings API returned HTTP ${initRes.status}`
-                });
+                const listData: any = await listRes.json().catch(() => ({}));
+                const wallets: any[] = listData?.data?.wallets || [];
+                const existing = wallets.find(
+                    (w) =>
+                        w.external_reference === customer.id ||
+                        (holderEmail && w.holder_email?.toLowerCase() === holderEmail.toLowerCase())
+                );
+                if (existing?.wallet_reference) {
+                    walletRef = existing.wallet_reference;
+                }
+            } catch {
+                // ignore lookup error and proceed to create
             }
+
+            // 2. Auto-create if still not found
+            if (!walletRef) {
+                const initRes = await fetch("https://moneypings.com/api/partner/wallets", {
+                    method: "POST",
+                    headers: { "X-API-Key": mpKey, "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        external_reference: customer.id,
+                        holder_name: holderName,
+                        holder_email: holderEmail,
+                        currency: "NGN"
+                    })
+                });
+                const initData: any = await initRes.json().catch(() => ({}));
+                walletRef = initData.data?.wallet_reference ?? "";
+
+                if (!walletRef) {
+                    console.error("[MoneyPings] Could not create wallet for customer:", initRes.status, initData);
+                    const mpMessage = initData?.message || initData?.error || `MoneyPings API returned HTTP ${initRes.status}`;
+                    return res.status(initRes.status === 403 ? 403 : 502).json({
+                        error: `MoneyPings: ${mpMessage}`,
+                        details: mpMessage,
+                        onboardingRequired: Boolean(initData?.onboarding_required),
+                    });
+                }
+            }
+
+            await prisma.customer.update({
+                where: { id: customer.id },
+                data: {
+                    metadata: {
+                        ...(typeof customer.metadata === "object" && customer.metadata !== null ? customer.metadata as object : {}),
+                        moneypingsWalletRef: walletRef
+                    }
+                }
+            });
         }
 
         // Amount in kobo (MoneyPings prefers integer kobo via amount_minor)
