@@ -1622,11 +1622,102 @@ router.post("/wallet/moneypings/pay-in", async (req: Request, res: Response) => 
             permanent: payInData.data?.permanent ?? true,
             reference: payInData.data?.reference,
             walletReference: payInData.data?.wallet_reference,
+            test: Boolean(payInData.data?.test || mpKey.startsWith("sk_test_")),
             notice: payInData.data?.notice
         });
     } catch (error) {
         console.error("[MoneyPings] Error generating pay-in account:", error);
         return res.status(500).json({ error: "Failed to generate pay-in account" });
+    }
+});
+
+/**
+ * POST /wallet/moneypings/sandbox-deposit
+ * Simulates an incoming deposit on MoneyPings using the sk_test_ API key:
+ *   POST https://moneypings.com/api/partner/sandbox/deposits
+ */
+router.post("/wallet/moneypings/sandbox-deposit", async (req: Request, res: Response) => {
+    try {
+        const testKey =
+            process.env.MONEYPINGS_TEST_API_KEY ||
+            (process.env.MONEYPINGS_API_KEY?.startsWith("sk_test_") ? process.env.MONEYPINGS_API_KEY : "");
+
+        if (!testKey || !testKey.startsWith("sk_test_")) {
+            return res.status(400).json({
+                error: "MoneyPings test API key (sk_test_...) is not configured. Sandbox deposits cannot run on a live key.",
+            });
+        }
+
+        const user = (req as any).user;
+        const customer = user.customer || await prisma.customer.findUnique({ where: { userId: user.id } });
+        if (!customer) {
+            return res.status(404).json({ error: "Customer record not found" });
+        }
+
+        const amount = Number(req.body?.amount || 2500);
+        if (!Number.isFinite(amount) || amount < 500) {
+            return res.status(400).json({ error: "Minimum deposit amount is ₦500" });
+        }
+
+        const meta: any = customer.metadata ?? {};
+        let walletRef: string = req.body?.walletReference || meta.moneypingsTestWalletRef || meta.moneypingsWalletRef || "";
+
+        if (!walletRef) {
+            const dbUser = await prisma.user.findUnique({ where: { id: user.id } });
+            const holderEmail = (dbUser?.email || user.email || customer.email || "").trim();
+            const holderName = [dbUser?.firstName, dbUser?.lastName].filter(Boolean).join(" ") || customer.fullName || customer.name || "Papa Ego Customer";
+            const initRes = await fetch("https://moneypings.com/api/partner/wallets", {
+                method: "POST",
+                headers: { "X-API-Key": testKey, "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    external_reference: `test_${customer.id}`,
+                    holder_name: holderName,
+                    holder_email: holderEmail,
+                    currency: "NGN",
+                }),
+            });
+            const initData: any = await initRes.json().catch(() => ({}));
+            walletRef = initData?.data?.wallet_reference || "";
+            if (!walletRef) {
+                return res.status(502).json({
+                    error: "Failed to create MoneyPings test wallet",
+                    details: initData?.message || initData?.error || `HTTP ${initRes.status}`,
+                });
+            }
+            await prisma.customer.update({
+                where: { id: customer.id },
+                data: {
+                    metadata: {
+                        ...(typeof customer.metadata === "object" && customer.metadata !== null ? customer.metadata as object : {}),
+                        moneypingsTestWalletRef: walletRef,
+                    },
+                },
+            });
+        }
+
+        const simRes = await fetch("https://moneypings.com/api/partner/sandbox/deposits", {
+            method: "POST",
+            headers: { "X-API-Key": testKey, "Content-Type": "application/json" },
+            body: JSON.stringify({ wallet_reference: walletRef, amount }),
+        });
+        const simData: any = await simRes.json().catch(() => ({}));
+        if (!simRes.ok) {
+            return res.status(502).json({
+                error: "MoneyPings sandbox deposit simulation failed",
+                details: simData?.message || simData?.error || `HTTP ${simRes.status}`,
+            });
+        }
+
+        return res.json({
+            success: true,
+            test: true,
+            walletReference: walletRef,
+            amount,
+            moneypingsResponse: simData,
+        });
+    } catch (error: any) {
+        console.error("[MoneyPings] Sandbox deposit error:", error);
+        return res.status(500).json({ error: error.message || "Failed to simulate MoneyPings deposit" });
     }
 });
 

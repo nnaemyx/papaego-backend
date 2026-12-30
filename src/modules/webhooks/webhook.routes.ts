@@ -145,11 +145,7 @@ router.post("/paystack", async (req: Request, res: Response) => {
 // using the secret returned when you register your endpoint URL.
 // The event to act on is "wallet.credited" — other events are acknowledged
 // but not processed (collection.received, collection.confirmed, etc.).
-router.post(
-    "/moneypings",
-    // Capture the exact bytes BEFORE any JSON parsing — required for HMAC
-    require("express").raw({ type: "*/*", limit: "1mb" }),
-    async (req: Request, res: Response) => {
+async function handleMoneyPingsWebhook(req: Request, res: Response, isSandboxRoute: boolean) {
     try {
         // rawBytes is a Buffer from express.raw(). Fall back to any pre-stored rawBody.
         const rawBytes: Buffer = Buffer.isBuffer(req.body)
@@ -164,6 +160,30 @@ router.post(
             parsedBody = JSON.parse(rawBytes.toString("utf8"));
         } catch {
             console.warn("[MoneyPings Webhook] Body is not valid JSON");
+        }
+
+        const isTestEvent = Boolean(parsedBody?.test || parsedBody?.data?.test);
+        const activeKey = process.env.MONEYPINGS_API_KEY || "";
+        const serverIsLiveOnly = activeKey.startsWith("sk_live_") && !process.env.MONEYPINGS_TEST_API_KEY;
+
+        // Safety guard: never allow a test/sandbox deposit to credit a live customer
+        if (isSandboxRoute && serverIsLiveOnly) {
+            await prisma.auditLog.create({
+                data: {
+                    actorId: "SYSTEM",
+                    role: "ADMIN",
+                    action: "MONEYPINGS_SANDBOX_WEBHOOK_ISOLATED",
+                    entity: "WebhookDelivery",
+                    entityId: String(req.headers["x-webhook-id"] || parsedBody?.id || "mp_sandbox"),
+                    ip: req.ip || "moneypings-sandbox",
+                    metadata: { environment: "sandbox", isolated: true, payload: parsedBody },
+                },
+            }).catch(() => {});
+            return res.status(200).json({ received: true, environment: "sandbox", isolated: true });
+        }
+        if (!isSandboxRoute && isTestEvent) {
+            console.warn("[MoneyPings Webhook] Ignored test=true event on live webhook route.");
+            return res.status(200).json({ received: true, ignored: "test_event_on_live_endpoint" });
         }
 
         const rawSecret = process.env.MONEYPINGS_WEBHOOK_SECRET || "";
@@ -403,8 +423,19 @@ router.post(
         console.error("[MoneyPings Webhook] Error processing event:", err);
         // Response already sent — don't try to send again
     }
-}); // end async handler
-// end router.post("/moneypings")
+}
+
+router.post(
+    "/moneypings",
+    require("express").raw({ type: "*/*", limit: "1mb" }),
+    (req: Request, res: Response) => handleMoneyPingsWebhook(req, res, false)
+);
+
+router.post(
+    "/moneypings/sandbox",
+    require("express").raw({ type: "*/*", limit: "1mb" }),
+    (req: Request, res: Response) => handleMoneyPingsWebhook(req, res, true)
+);
 
 router.post("/payment", async (req: Request, res: Response) => {
     const signature = req.headers["x-signature"] as string;
